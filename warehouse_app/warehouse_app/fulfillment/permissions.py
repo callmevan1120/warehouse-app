@@ -23,6 +23,13 @@ def require_read() -> None:
 		raise frappe.PermissionError("Fulfillment workspace requires a warehouse role.")
 
 
+def require_company_read(company: str) -> None:
+	if not isinstance(company, str) or not company.strip():
+		frappe.throw("Company is required.", frappe.ValidationError)
+	if not frappe.has_permission("Company", doc=company, ptype="read"):
+		raise frappe.PermissionError
+
+
 def require_write() -> None:
 	if not has_write_roles(set(frappe.get_roles())):
 		raise frappe.PermissionError("Fulfillment writes require System Manager or paired stock roles.")

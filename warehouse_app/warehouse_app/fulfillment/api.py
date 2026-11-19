@@ -56,7 +56,7 @@ from warehouse_app.warehouse_app.fulfillment.packing_slip_page import (
 	save_packing_driver as _save_packing_driver,
 )
 from warehouse_app.warehouse_app.fulfillment.permissions import (
-	require_manifest_write,
+	require_company_read,
 	require_read,
 )
 from warehouse_app.warehouse_app.fulfillment.settings_api import (
@@ -320,9 +320,14 @@ def get_delivery_summary_html(company=None, delivery_date=None):
 
 @frappe.whitelist(methods=["GET"])
 def get_packing_slips_print_html(delivery_note):
-	if not delivery_note:
-		return ""
-	slips = frappe.get_all(
+	require_read()
+	if not isinstance(delivery_note, str) or not delivery_note:
+		frappe.throw("Delivery Note is required.", frappe.ValidationError)
+	if not frappe.has_permission("Delivery Note", doc=delivery_note, ptype="read"):
+		raise frappe.PermissionError
+	company = frappe.db.get_value("Delivery Note", delivery_note, "company")
+	require_company_read(company)
+	slips = frappe.get_list(
 		"Packing Slip",
 		filters={"delivery_note": delivery_note, "docstatus": 1},
 		order_by="from_case_no asc",
@@ -404,7 +409,6 @@ def get_manifest_candidates(company=None, delivery_date=None):
 
 @frappe.whitelist(methods=["POST"])
 def save_delivery_manifest(payload=None):
-	require_manifest_write()
 	if isinstance(payload, str):
 		try:
 			payload = json.loads(payload)

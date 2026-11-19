@@ -10,6 +10,7 @@ from warehouse_app.warehouse_app.fulfillment.permissions import (
 	has_approver_roles,
 	has_write_roles,
 	require_approver,
+	require_manifest_write,
 	require_read,
 	require_write,
 )
@@ -58,3 +59,12 @@ class TestFulfillmentRoleRequirements(unittest.TestCase):
 	def test_paired_stock_roles_can_write_and_approve(self, _roles):
 		require_write()
 		require_approver()
+
+	@patch("warehouse_app.warehouse_app.fulfillment.permissions.frappe.get_roles", return_value=["Stock User"])
+	def test_stock_user_can_use_manifest_driver_path(self, _roles):
+		require_manifest_write()
+
+	@patch("warehouse_app.warehouse_app.fulfillment.permissions.frappe.get_roles", return_value=[])
+	def test_manifest_write_requires_a_warehouse_role(self, _roles):
+		with self.assertRaises(frappe.PermissionError):
+			require_manifest_write()

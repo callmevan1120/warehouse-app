@@ -6,6 +6,7 @@ Head: 2026-11-18 — **Bugfixes skip-dry & restyle biru soft** (uncommitted): (1
 
 - Reconciled PR #3 with `upstream/main` at `4f20ea3` on `fix/fulfillment-pr3-conflicts`. The original `feat/fulfillment-stage-tabs` branch and PR #3 remain unchanged.
 - This branch keeps the stage-tab UI. The earlier stacked one-scroll layout is deferred to a separate change.
+- Packing Slip and Manifest reads now check Company/document access. Packing edits use native permissions; lone Stock User Manifest edits remain limited to driver and vehicle fields.
 - The replacement branch is local and not pushed. PR #3 remains open because this session cannot close GitHub pull requests.
 
 ## Known issues
@@ -53,7 +54,7 @@ Head: 2026-11-18 — **Bugfixes skip-dry & restyle biru soft** (uncommitted): (1
 - Unit tests: 98/98 tests PASS in 0.021s.
 - `erp.localhost` migration: 0 errors; `get_order_queue` loads 411 production SOs without a single exception.
 - Frontend: built cleanly (`npm run build`), served HTTP 200 on port 8080.
-- Conflict sync: 146 fulfillment unit tests, 1 upgrade regression, 14 frontend tests, 82 SR client tests, Vite build, `bench migrate`, and W54/W49 gates passed on `fulfillment.localhost`.
+- Conflict sync: 163 fulfillment/security unit tests, 1 upgrade regression, 14 frontend tests, 82 SR client tests, Vite build, `bench migrate`, and W54/W49 gates passed on `fulfillment.localhost`.
 
 ## Next
 
@@ -69,4 +70,4 @@ Head: 2026-11-18 — **Bugfixes skip-dry & restyle biru soft** (uncommitted): (1
 
 ## Changelog
 
-- 2026-11-19: Reconciled PR #3 with current upstream on a replacement branch. No push, PR edit, or production deployment was made.
+- 2026-11-19: Reconciled PR #3 with current upstream and added Company/native-permission checks to Packing Slip and Manifest APIs. No push, PR edit, or production deployment was made.

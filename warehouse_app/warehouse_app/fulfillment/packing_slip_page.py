@@ -15,7 +15,11 @@ import frappe
 from frappe.utils import escape_html, flt, getdate
 
 from warehouse_app.warehouse_app.fulfillment.manifest import estimate_weight
-from warehouse_app.warehouse_app.fulfillment.permissions import require_read
+from warehouse_app.warehouse_app.fulfillment.permissions import (
+	require_company_read,
+	require_read,
+	require_write,
+)
 from warehouse_app.warehouse_app.fulfillment.profile import (
 	resolve_dry_exceptions,
 	resolve_frozen,
@@ -202,13 +206,21 @@ def packing_summary(ps_docs: list[dict]) -> dict:
 # ---------------------------------------------------------------- frappe layer
 
 
+def _require_sales_order_read(name: str) -> None:
+	if not isinstance(name, str) or not name:
+		frappe.throw("Sales Order name is required.", frappe.ValidationError)
+	if not frappe.has_permission("Sales Order", doc=name, ptype="read"):
+		raise frappe.PermissionError
+
+
 def load_packing_slips(company: str, from_date: str, to_date: str) -> dict:
 	"""List of packing papers per Sales Order: every SO with a non-cancelled
 	Delivery Note (picked/packed). Editable until the DN is submitted."""
+	require_company_read(company)
 	so_filters = {"company": company, "docstatus": 1}
 	if from_date or to_date:
 		so_filters["delivery_date"] = ("between", [from_date or to_date, to_date or from_date])
-	sos = frappe.get_all(
+	sos = frappe.get_list(
 		"Sales Order",
 		filters=so_filters,
 		fields=["name", "customer", "customer_name", "delivery_date", "po_no"],
@@ -228,43 +240,61 @@ def load_packing_slips(company: str, from_date: str, to_date: str) -> dict:
 	dn_by_so: dict[str, list[str]] = {}
 	for row in dn_links:
 		dn_by_so.setdefault(row.against_sales_order, []).append(row.parent)
-	dn_status = {
-		row["name"]: row["docstatus"]
-		for row in frappe.get_all(
+	candidate_dn_names = sorted({dn for names in dn_by_so.values() for dn in names})
+	dn_rows = (
+		frappe.get_list(
 			"Delivery Note",
-			filters={"name": ("in", sorted({p for v in dn_by_so.values() for p in v}))} if dn_by_so else {"name": ("in", [])},
-			fields=["name", "docstatus"],
+			filters={"name": ("in", candidate_dn_names)},
+			fields=["name", "docstatus", "company"],
 			limit_page_length=0,
 		)
-	}
+		if candidate_dn_names
+		else []
+	)
+	dn_by_name = {row["name"]: row for row in dn_rows}
 
 	ps_counts: dict[str, int] = {}
-	for row in frappe.get_all(
-		"Packing Slip",
-		filters={"docstatus": ("<", 2)},
-		fields=["delivery_note"],
-		limit_page_length=0,
-	):
-		ps_counts[row["delivery_note"]] = ps_counts.get(row["delivery_note"], 0) + 1
-
-	# Packing results per DN (for the Fulfillment Packing tab summary).
-	ps_docs = frappe.get_all(
-		"Packing Slip",
-		filters={"docstatus": ("<", 2)},
-		fields=["name", "delivery_note", "from_case_no", "custom_box_size", "net_weight_pkg", "custom_driver", "custom_vehicle_no"],
-		order_by="from_case_no asc",
-		limit_page_length=0,
+	readable_dn_names = sorted(
+		{
+			dn
+			for so_name, names in dn_by_so.items()
+			for dn in names
+			if dn in dn_by_name
+			and dn_by_name[dn]["docstatus"] != 2
+			and dn_by_name[dn]["company"] == company
+		}
+	)
+	# Packing results are limited to readable DNs for the selected company.
+	ps_docs = (
+		frappe.get_list(
+			"Packing Slip",
+			filters={"delivery_note": ("in", readable_dn_names), "docstatus": ("<", 2)},
+			fields=["name", "delivery_note", "from_case_no", "custom_box_size", "net_weight_pkg", "custom_driver", "custom_vehicle_no"],
+			order_by="from_case_no asc",
+			limit_page_length=0,
+		)
+		if readable_dn_names
+		else []
 	)
 	ps_by_dn: dict[str, list[dict]] = {}
 	for row in ps_docs:
+		ps_counts[row["delivery_note"]] = ps_counts.get(row["delivery_note"], 0) + 1
 		ps_by_dn.setdefault(row["delivery_note"], []).append(row)
 
 	slips: list[dict] = []
 	for so_name, so in so_by_name.items():
-		dn_names = sorted({dn for dn in dn_by_so.get(so_name, []) if dn_status.get(dn) not in (None, 2)})
+		dn_names = sorted(
+			{
+				dn
+				for dn in dn_by_so.get(so_name, [])
+				if dn in dn_by_name
+				and dn_by_name[dn]["docstatus"] != 2
+				and dn_by_name[dn]["company"] == company
+			}
+		)
 		if not dn_names:
 			continue
-		dn_docstatus = min(dn_status[dn] for dn in dn_names)
+		dn_docstatus = min(dn_by_name[dn]["docstatus"] for dn in dn_names)
 		ps_total = sum(ps_counts.get(dn, 0) for dn in dn_names)
 		# Aggregate packing results across every DN of the SO.
 		summary = packing_summary([doc for dn in dn_names for doc in ps_by_dn.get(dn, [])])
@@ -294,18 +324,21 @@ def load_packing_slips(company: str, from_date: str, to_date: str) -> dict:
 def save_packing_driver(company: str, date: str, driver: str, vehicle_no: str) -> dict:
 	"""Apply one driver + vehicle number to every draft Packing Slip of the
 	given delivery date (driver is shared across packings, not per slip)."""
+	require_write()
 	require_read()
 	res = load_packing_slips(company, date or "", date or "")
 	updated = 0
 	for row in res["slips"]:
 		if not row.get("editable"):
 			continue
-		for sib in frappe.get_all(
+		for sib in frappe.get_list(
 			"Packing Slip", filters={"delivery_note": row["delivery_note"], "docstatus": 0}, pluck="name", limit_page_length=0
 		):
-			frappe.db.set_value("Packing Slip", sib, {"custom_driver": driver or "", "custom_vehicle_no": vehicle_no or ""})
+			doc = frappe.get_doc("Packing Slip", sib)
+			doc.custom_driver = driver or ""
+			doc.custom_vehicle_no = vehicle_no or ""
+			doc.save()
 			updated += 1
-	frappe.db.commit()
 	return {"updated": updated}
 
 
@@ -313,11 +346,13 @@ def load_packing_slip(name: str) -> dict:
 	"""Editor payload for one Sales Order: koli lines from its Packing Slips
 	(fallback: DN items when packing has not run yet), header, totals."""
 	require_read()
+	_require_sales_order_read(name)
 	so = frappe.db.get_value(
-		"Sales Order", name, ["customer", "customer_name", "po_no", "delivery_date"], as_dict=True
+		"Sales Order", name, ["company", "customer", "customer_name", "po_no", "delivery_date"], as_dict=True
 	)
 	if not so:
 		frappe.throw(f"Sales Order {name} not found.", frappe.DoesNotExistError)
+	require_company_read(so.company)
 	header = {
 		"customer": so.customer,
 		"customer_name": so.customer_name or so.customer,
@@ -331,21 +366,31 @@ def load_packing_slip(name: str) -> dict:
 		pluck="parent",
 		limit_page_length=0,
 	)
+	candidate_dn_names = sorted(set(dn_links))
+	dn_rows = (
+		frappe.get_list(
+			"Delivery Note",
+			filters={"name": ("in", candidate_dn_names)},
+			fields=["name", "docstatus", "company"],
+			limit_page_length=0,
+		)
+		if candidate_dn_names
+		else []
+	)
+	dn_by_name = {row.name: row for row in dn_rows}
 	dn_names = sorted(
-		{
-			dn
-			for dn in dn_links
-			if frappe.db.get_value("Delivery Note", dn, "docstatus") != 2
-		}
+		name
+		for name, row in dn_by_name.items()
+		if row.docstatus != 2 and row.company == so.company
 	)
 	if not dn_names:
 		frappe.throw(f"No Delivery Note for {name}.", frappe.DoesNotExistError)
 	# Prefer the draft DN (still editable); a submitted sibling is read-only.
-	draft_dns = [dn for dn in dn_names if frappe.db.get_value("Delivery Note", dn, "docstatus") == 0]
+	draft_dns = [dn for dn in dn_names if dn_by_name[dn].docstatus == 0]
 	dn_name = draft_dns[-1] if draft_dns else dn_names[-1]
 	editable = bool(draft_dns)
 
-	siblings = frappe.get_all(
+	siblings = frappe.get_list(
 		"Packing Slip",
 		filters={"delivery_note": dn_name, "docstatus": ("<", 2)},
 		fields=["name", "from_case_no", "custom_box_size", "net_weight_pkg", "custom_driver", "custom_vehicle_no"],
@@ -357,14 +402,14 @@ def load_packing_slip(name: str) -> dict:
 		# so mixed dry/frozen koli split correctly; box_size stays only as the
 		# physical koli marker when no profile exists.
 		docs = [frappe.get_doc("Packing Slip", s.name) for s in siblings]
-		company = frappe.db.get_value("Delivery Note", dn_name, "company")
+		company = dn_by_name[dn_name].company
 		frozen_set, dry_exc = _frozen_profile(company)
 		item_groups: dict = {}
 		if frozen_set is not None:
 			codes = sorted({it.item_code for d in docs for it in d.items})
 			item_groups = {
 				r.name: r.item_group
-				for r in frappe.get_all(
+				for r in frappe.get_list(
 					"Item",
 					filters={"name": ["in", codes or ["-"]]},
 					fields=["name", "item_group"],
@@ -398,7 +443,7 @@ def load_packing_slip(name: str) -> dict:
 		lines = _lines_from_dn(dn_name)
 
 	# DN items for the editor's add-row picker.
-	dn_item_rows = frappe.get_all(
+	dn_item_rows = frappe.get_list(
 		"Delivery Note Item",
 		filters={"parent": dn_name},
 		fields=["item_code", "item_name", "stock_uom", "uom", "qty"],
@@ -438,13 +483,23 @@ def _lines_from_dn(dn_name: str) -> list[dict]:
 	item, frozen/dry via Item master category, sequential koli numbers."""
 	company = frappe.db.get_value("Delivery Note", dn_name, "company")
 	frozen, dry_exceptions = _frozen_profile(company)
-	items = frappe.get_all(
+	items = frappe.get_list(
 		"Delivery Note Item",
 		filters={"parent": dn_name},
 		fields=["item_code", "item_name", "qty", "uom", "stock_uom", "item_group"],
 		order_by="idx asc",
 		limit_page_length=0,
 	)
+	item_names = sorted({row.item_code for row in items if row.item_code})
+	item_weights = {
+		row.name: row.weight_per_unit
+		for row in frappe.get_list(
+			"Item",
+			filters={"name": ("in", item_names or ["-"])},
+			fields=["name", "weight_per_unit"],
+			limit_page_length=0,
+		)
+	}
 	dry_koli = frozen_koli = 0
 	lines = []
 	for it in items:
@@ -475,7 +530,7 @@ def _lines_from_dn(dn_name: str) -> list[dict]:
 		# Estimasi sama seperti jalur Packing Slip: CSV master, lalu Item master.
 		est = csv_estimasi(line["item_name"], qty)
 		if est is None:
-			wpu = frappe.db.get_value("Item", it.item_code, "weight_per_unit")
+			wpu = item_weights.get(it.item_code)
 			est = estimate_weight(qty, wpu)
 		if est is not None:
 			line["estimated_weight"] = est
@@ -486,6 +541,7 @@ def _lines_from_dn(dn_name: str) -> list[dict]:
 def save_packing_slip(name: str, lines: list, driver: str = "", vehicle_no: str = "") -> dict:
 	"""Persist edited koli lines onto draft Packing Slip documents of the SO's
 	Delivery Note (one doc per koli). Blocked once the DN is submitted."""
+	require_write()
 	require_read()
 	if isinstance(lines, str):
 		try:
@@ -500,7 +556,7 @@ def save_packing_slip(name: str, lines: list, driver: str = "", vehicle_no: str 
 	# Validate against the DN item set before touching any document.
 	dn_items = {
 		row.item_code
-		for row in frappe.get_all(
+		for row in frappe.get_list(
 			"Delivery Note Item", filters={"parent": dn_name}, fields=["item_code"], limit_page_length=0
 		)
 	}
@@ -514,7 +570,7 @@ def save_packing_slip(name: str, lines: list, driver: str = "", vehicle_no: str 
 		koli = max(1, int(flt(line.get("koli_no")) or 1))
 		by_koli.setdefault(koli, []).append(line)
 
-	siblings = frappe.get_all(
+	siblings = frappe.get_list(
 		"Packing Slip",
 		filters={"delivery_note": dn_name, "docstatus": 0},
 		fields=["name", "from_case_no"],
@@ -566,27 +622,27 @@ def save_packing_slip(name: str, lines: list, driver: str = "", vehicle_no: str 
 				},
 			)
 		if not doc.name:
-			doc.insert(ignore_permissions=True)  # insert after items: PS requires >=1 line
-		doc.save(ignore_permissions=True)
+			doc.insert()  # insert after items: PS requires >=1 line
+		doc.save()
 
 	# Koli rows removed in the editor: delete those draft slips.
 	for case_no, sib_name in sibling_by_case.items():
 		if case_no not in by_koli:
-			frappe.delete_doc("Packing Slip", sib_name, ignore_permissions=True, force=1)
+			frappe.delete_doc("Packing Slip", sib_name, force=1)
 
 	# Driver + vehicle number: uniform across every draft PS of the DN.
 	if driver or vehicle_no:
-		for sib in frappe.get_all(
+		for sib in frappe.get_list(
 			"Packing Slip",
 			filters={"delivery_note": dn_name, "docstatus": 0},
 			pluck="name",
 			limit_page_length=0,
 		):
-			frappe.db.set_value(
-				"Packing Slip", sib, {"custom_driver": driver, "custom_vehicle_no": vehicle_no}
-			)
+			doc = frappe.get_doc("Packing Slip", sib)
+			doc.custom_driver = driver
+			doc.custom_vehicle_no = vehicle_no
+			doc.save()
 
-	frappe.db.commit()
 	return {"name": name, "totals": slip_totals(lines or [])}
 
 

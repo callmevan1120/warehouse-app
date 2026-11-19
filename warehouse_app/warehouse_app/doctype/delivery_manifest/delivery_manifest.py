@@ -13,7 +13,12 @@ from warehouse_app.warehouse_app.fulfillment.manifest import (
 	estimate_weight,
 	total_weight,
 )
-from warehouse_app.warehouse_app.fulfillment.permissions import is_manifest_driver_only
+from warehouse_app.warehouse_app.fulfillment.permissions import (
+	is_manifest_driver_only,
+	require_company_read,
+	require_manifest_write,
+	require_read,
+)
 from warehouse_app.warehouse_app.fulfillment.profile import (
 	get_profile,
 	resolve_dry_exceptions,
@@ -50,6 +55,7 @@ def customer_region(customer: str) -> str:
 
 
 def _packing_list_data(doc) -> dict:
+	require_company_read(doc.company)
 	profile = get_profile(doc.company) or {}
 	frozen = resolve_frozen(profile)
 	dry_exceptions = resolve_dry_exceptions(profile) if profile else set()
@@ -59,14 +65,23 @@ def _packing_list_data(doc) -> dict:
 	for region in doc.regions or []:
 		region_meta.setdefault(region.region, {"vehicle": region.vehicle, "driver": region.driver})
 
-	dn_names = [
+	candidate_dn_names = [
 		row.delivery_note for row in (doc.outlets or []) if getattr(row, "delivery_note", None)
 	]
+	dn_rows = (
+		frappe.get_list(
+			"Delivery Note",
+			filters={"name": ("in", candidate_dn_names)},
+			fields=["name", "company"],
+			limit_page_length=0,
+		)
+		if candidate_dn_names
+		else []
+	)
+	dn_names = [row.name for row in dn_rows if row.company == doc.company]
 	dn_by_name: dict[str, Document] = {}
 	item_codes: set[str] = set()
 	for name in dn_names:
-		if not frappe.db.exists("Delivery Note", name):
-			continue
 		dn = frappe.get_doc("Delivery Note", name)
 		dn_by_name[name] = dn
 		for item in dn.items:
@@ -148,7 +163,9 @@ def _packing_list_data(doc) -> dict:
 def manifest_candidates(company: str, delivery_date: str) -> list[dict]:
 	"""Draft/submitted Delivery Notes whose Sales Order ships on ``delivery_date``,
 	grouped by customer, to pre-fill the manifest dialog."""
-	so_names = frappe.get_all(
+	require_read()
+	require_company_read(company)
+	so_names = frappe.get_list(
 		"Sales Order",
 		filters={"company": company, "delivery_date": delivery_date, "docstatus": 1},
 		pluck="name",
@@ -166,16 +183,16 @@ def manifest_candidates(company: str, delivery_date: str) -> list[dict]:
 	if not dn_names:
 		return []
 
-	dn_rows = frappe.get_all(
+	dn_rows = frappe.get_list(
 		"Delivery Note",
 		filters={"name": ("in", dn_names)},
-		fields=["name", "customer", "customer_name", "docstatus", "status"],
+		fields=["name", "customer", "customer_name", "docstatus", "status", "company"],
 		limit_page_length=0,
 	)
 
 	grouped: dict[str, dict] = {}
 	for row in dn_rows:
-		if row.docstatus == 2:  # cancelled
+		if row.docstatus == 2 or row.company != company:  # cancelled or foreign company
 			continue
 		bucket = grouped.setdefault(
 			row.customer,
@@ -199,18 +216,34 @@ def manifest_candidates(company: str, delivery_date: str) -> list[dict]:
 def save_manifest(payload: dict) -> dict:
 	"""Create or update a Delivery Manifest from the dialog payload. A lone
 	Stock User may only edit driver/vehicle of an existing manifest's regions."""
+	require_manifest_write()
+	if not isinstance(payload, dict):
+		raise frappe.ValidationError("Payload is required.")
 	existing = payload.get("name")
-	if existing and not frappe.db.exists("Delivery Manifest", existing):
-		raise frappe.ValidationError(f"Delivery Manifest {existing!r} does not exist.")
-	doc = frappe.get_doc("Delivery Manifest", existing) if existing else frappe.new_doc("Delivery Manifest")
-
-	if existing and doc.docstatus != 0:
-		raise frappe.ValidationError("Only draft Delivery Manifests can be edited.")
+	if existing:
+		if not isinstance(existing, str):
+			raise frappe.ValidationError("Invalid Delivery Manifest name.")
+		if not frappe.has_permission("Delivery Manifest", doc=existing, ptype="read"):
+			raise frappe.PermissionError
+		if not frappe.db.exists("Delivery Manifest", existing):
+			raise frappe.ValidationError(f"Delivery Manifest {existing!r} does not exist.")
+		doc = frappe.get_doc("Delivery Manifest", existing)
+		company = doc.company
+		require_company_read(company)
+		if payload.get("company") and payload.get("company") != company:
+			raise frappe.ValidationError("A Delivery Manifest cannot change Company.")
+		if doc.docstatus != 0:
+			raise frappe.ValidationError("Only draft Delivery Manifests can be edited.")
+	else:
+		company = payload.get("company") or frappe.defaults.get_user_default("Company")
+		require_company_read(company)
+		doc = frappe.new_doc("Delivery Manifest")
+		doc.company = company
 
 	if is_manifest_driver_only():
 		return _save_driver_fields(doc, payload)
 
-	doc.company = payload.get("company") or frappe.defaults.get_user_default("Company")
+	doc.company = company
 	doc.delivery_date = payload.get("delivery_date")
 	doc.box_big_depart = _int_or_zero(payload.get("box_big_depart"))
 	doc.box_small_depart = _int_or_zero(payload.get("box_small_depart"))
@@ -234,16 +267,21 @@ def save_manifest(payload: dict) -> dict:
 	doc.outlets = []
 	for row in payload.get("outlets") or []:
 		dn_name = row.get("delivery_note")
-		if not dn_name or not frappe.db.exists("Delivery Note", dn_name):
+		if not isinstance(dn_name, str) or not dn_name:
 			raise frappe.ValidationError(f"Delivery Note {dn_name!r} does not exist.")
-		dn_docstatus = frappe.db.get_value("Delivery Note", dn_name, "docstatus")
-		if dn_docstatus == 2:
-			raise frappe.ValidationError(f"Delivery Note {dn_name} is cancelled.")
+		if not frappe.has_permission("Delivery Note", doc=dn_name, ptype="read"):
+			raise frappe.PermissionError
+		if not frappe.db.exists("Delivery Note", dn_name):
+			raise frappe.ValidationError(f"Delivery Note {dn_name!r} does not exist.")
 		dn = frappe.get_doc("Delivery Note", dn_name)
+		if dn.company != company:
+			raise frappe.PermissionError
+		if dn.docstatus == 2:
+			raise frappe.ValidationError(f"Delivery Note {dn_name} is cancelled.")
 		doc.append(
 			"outlets",
 			{
-				"customer": row.get("customer") or dn.customer,
+				"customer": dn.customer,
 				"customer_name": dn.customer_name,
 				"delivery_note": dn_name,
 				"region": _clean(row.get("region")),
@@ -254,10 +292,9 @@ def save_manifest(payload: dict) -> dict:
 		)
 
 	if existing:
-		doc.save(ignore_permissions=True)
+		doc.save()
 	else:
-		doc.insert(ignore_permissions=True)
-	frappe.db.commit()
+		doc.insert()
 	return {"name": doc.name}
 
 
@@ -277,14 +314,14 @@ def _save_driver_fields(doc: Document, payload: dict) -> dict:
 		changed = True
 	if changed:
 		doc.save(ignore_permissions=True)
-		frappe.db.commit()
 	return {"name": doc.name}
 
 
 def get_manifests(company: str, delivery_date: str) -> dict:
 	"""Manifest list for the day, to reopen an existing packing list. Includes
 	``driver_only`` so the UI can lock non-driver fields for a lone Stock User."""
-	names = frappe.get_all(
+	require_company_read(company)
+	names = frappe.get_list(
 		"Delivery Manifest",
 		filters={"company": company, "delivery_date": delivery_date},
 		fields=["name", "delivery_date", "modified"],
@@ -306,7 +343,12 @@ def get_manifests(company: str, delivery_date: str) -> dict:
 
 
 def get_manifest(name: str) -> dict:
+	if not isinstance(name, str) or not name:
+		frappe.throw("Delivery Manifest name is required.", frappe.ValidationError)
+	if not frappe.has_permission("Delivery Manifest", doc=name, ptype="read"):
+		raise frappe.PermissionError
 	doc = frappe.get_doc("Delivery Manifest", name)
+	require_company_read(doc.company)
 	return {
 		"name": doc.name,
 		"company": doc.company,
@@ -348,7 +390,7 @@ def _clean(value):
 def _item_master(item_codes: set[str]) -> dict[str, dict]:
 	if not item_codes:
 		return {}
-	rows = frappe.get_all(
+	rows = frappe.get_list(
 		"Item",
 		filters={"name": ("in", sorted(item_codes))},
 		fields=[
