@@ -50,7 +50,7 @@ import frappe
 from frappe.utils import flt, nowdate, nowtime
 
 from warehouse_app import upgrade
-from warehouse_app.inventory_uom import (
+from warehouse_app.sr_uom import (
 	SR_AFTER_FIELD,
 	SR_BEFORE_FIELD,
 	SR_DIFF_FIELD,
@@ -169,13 +169,13 @@ def _run_gate(check):
 		f"ada={sorted(by_name)}, want={sorted(specs)}",
 	)
 
-	# --- Client Script SR ber-marker, enabled ---
+	# --- Client Script SR ber-marker, retired (disabled) ---
 	enabled = frappe.db.get_value(
 		"Client Script",
 		{"dt": "Stock Reconciliation", "script": ("like", "%" + MARKER + "%")},
 		"enabled",
 	)
-	check("client_script", int(enabled or 0) == 1, f"enabled={enabled!r} (marker {MARKER!r})")
+	check("client_script", int(enabled or 0) == 0, f"retired: enabled={enabled!r} (marker {MARKER!r})")
 
 	skip_reason = None
 	if not company:
@@ -193,6 +193,7 @@ def _run_gate(check):
 			"native_row_untouched",
 			"no_change_throws_native",
 			"fetch_items_enriched",
+			"fetch_items_stock_uom",
 		):
 			check(name, True, skip_reason)
 	else:
@@ -213,7 +214,7 @@ def _run_gate(check):
 			first in ("created", "updated", "unchanged")
 			and second == "unchanged"
 			and bool(script_row)
-			and int(script_row.enabled or 0) == 1
+			and int(script_row.enabled or 0) == 0
 			and MARKER in (script_row.script or ""),
 			f"first={first!r}, second={second!r}, script={'ada' if script_row else 'absen'}",
 		)
@@ -639,6 +640,24 @@ def _run_sr_cases(check, stock, alt, invalid, item_group, company, warehouse):
 		)
 	except Exception as e:
 		check("fetch_items_enriched", False, f"{type(e).__name__}: {str(e)[:200]}")
+
+	# --- Case 9: item without inventory UOM still gets the columns, in stock UOM ---
+	try:
+		frappe.db.set_value("Item", item.name, upgrade.ITEM_UOM_FIELD, None)
+		fetch_rows = sr_get_items(warehouse, nowdate(), nowtime(), company, item_code=item.name)
+		row = fetch_rows[0] if fetch_rows else {}
+		ok = bool(
+			fetch_rows
+			and row.get(SR_UOM_FIELD) == stock
+			and flt(row.get(SR_FACTOR_FIELD)) == 1
+			and abs(flt(row.get(SR_BEFORE_FIELD)) - flt(row.get("qty"))) < 0.001
+			and abs(flt(row.get(SR_AFTER_FIELD)) - flt(row.get("qty"))) < 0.001
+		)
+		check("fetch_items_stock_uom", ok, f"item={item.name}, row={dict(row) if row else None}, want uom={stock}")
+	except Exception as e:
+		check("fetch_items_stock_uom", False, f"{type(e).__name__}: {str(e)[:200]}")
+	finally:
+		frappe.db.set_value("Item", item.name, upgrade.ITEM_UOM_FIELD, alt)
 
 
 def _teardown(check):

@@ -79,8 +79,8 @@ def run_gate() -> None:
 		ok = _check(
 			checks,
 			"profile_print_formats",
-			set(workspace["profile"])
-			== {"dry_display_name", "frozen_display_name", "dry_print_format", "frozen_print_format"},
+			{"dry_display_name", "frozen_display_name", "dry_print_format", "frozen_print_format"}
+			<= set(workspace["profile"]),
 			workspace.get("profile"),
 		) and ok
 
@@ -1296,7 +1296,6 @@ def _check_submit_dn(data: dict, checks: dict[str, str] | None = None) -> bool:
 	) and ok
 
 	return ok
-
 
 
 

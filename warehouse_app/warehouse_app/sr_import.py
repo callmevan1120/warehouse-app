@@ -15,12 +15,11 @@
 # Keputusan desain (plan W25 disetujui user + ruling advisor 2026-09-29):
 #   - Custom flat importer, BUKAN reuse Data Import (formatnya tetap musuh
 #     pengguna; hak aksesnya pun teritori System/Import Manager).
-#   - Konversi UOM tetap DIJAGA hook W23 (apply_sr_inventory_uom,
-#     before_validate) saat draft disimpan. Endpoint menghitung qty/rate native
-#     untuk grid dengan MATEMATIKA YANG SAMA, karena fill grid programatik
-#     (add_child + $.extend + refresh_field) TIDAK menjalankan handler baris
-#     klien (custom_uom/custom_qty_after dst) — baris tanpa kolom turunan akan
-#     menyimpan nilai mentah.
+#   - Konversi UOM tetap DIJAGA sr_uom.apply_to_doc saat draft disimpan.
+#     Endpoint menghitung qty/rate native untuk grid dengan MATEMATIKA YANG SAMA,
+#     karena fill grid programatik (add_child + $.extend + refresh_field) TIDAK
+#     menjalankan handler baris klien (custom_uom/custom_qty_after dst) — baris
+#     tanpa kolom turunan akan menyimpan nilai mentah.
 #   - Multicompany-safe: company dari DOKUMEN — dialog memfilter Warehouse ke
 #     doc.company dan validasi menolak gudang milik perusahaan lain.
 #   - Kolom "Current Qty" di template = snapshot info saat download; saldo
@@ -51,14 +50,19 @@ import frappe
 from frappe import _
 from frappe.utils import cint, cstr, escape_html, flt, nowdate, nowtime
 
-from warehouse_app.inventory_uom import (
-	ITEM_UOM_FIELD,
+from warehouse_app.inventory_uom import ITEM_UOM_FIELD
+from warehouse_app.sr_access import assert_sr_access
+from warehouse_app.sr_uom import (
+	QTY_UOM_DECIMALS,
 	SR_AFTER_FIELD,
 	SR_BEFORE_FIELD,
 	SR_DIFF_FIELD,
 	SR_FACTOR_FIELD,
 	SR_RATE_FIELD,
 	SR_UOM_FIELD,
+	compute_row,
+	precisions,
+	resolve_factors,
 )
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
@@ -92,16 +96,16 @@ _HEADER_KEYS = {
 # ---------------------------------------------------------------------------
 
 
-def build_count_rows(warehouse, include_zero_stock=False):
+def build_count_rows(warehouse, include_zero_stock=False, posting_date=None, posting_time=None):
 	"""Baris prefill template: satu baris per item yang pernah bergerak di
 	`warehouse` (default hanya yang stoknya ≠ 0). Item disabled dan item
 	ber-serial/batch native dikecualikan (v1: hitung via form SR). UOM baris =
 	Default Inventory UOM item (fallback stock UOM bila kosong/tak punya
-	konversi); current qty = Bin.actual_qty ÷ faktor."""
+	konversi); current qty = Bin.actual_qty ÷ faktor (atau SLE qty_after_transaction bila posting_date diberikan)."""
 	if not warehouse or not frappe.db.exists("Warehouse", warehouse):
 		frappe.throw(_("Warehouse {0} not found.").format(frappe.bold(warehouse)))
 	bin_filters = {"warehouse": warehouse}
-	if not cint(include_zero_stock):
+	if not posting_date and not cint(include_zero_stock):
 		bin_filters["actual_qty"] = ("!=", 0)
 	bins = frappe.get_all(
 		"Bin", filters=bin_filters, fields=["item_code", "actual_qty"], order_by="item_code"
@@ -149,13 +153,28 @@ def build_count_rows(warehouse, include_zero_stock=False):
 		if not factor:
 			# Default Inventory UOM tak punya baris konversi → fallback stock UOM
 			uom, factor = item.stock_uom, 1.0
+		if posting_date:
+			from erpnext.stock.stock_ledger import get_previous_sle
+			sle_args = {
+				"item_code": item.name,
+				"warehouse": warehouse,
+				"posting_date": posting_date,
+			}
+			if posting_time:
+				sle_args["posting_time"] = posting_time
+			sle = get_previous_sle(sle_args) or {}
+			stock_qty = flt(sle.get("qty_after_transaction"))
+			if not cint(include_zero_stock) and stock_qty == 0:
+				continue
+		else:
+			stock_qty = flt(b.actual_qty)
 		rows.append(
 			{
 				"item_code": item.name,
 				"item_name": item.item_name or item.name,
 				"warehouse": warehouse,
 				"uom": uom,
-				"current_qty": flt(flt(b.actual_qty) / factor, 3),
+				"current_qty": flt(stock_qty / factor, 3),
 			}
 		)
 	rows.sort(key=lambda r: r["item_code"])
@@ -198,12 +217,22 @@ def make_template_bytes(rows, file_type="xlsx"):
 
 
 @frappe.whitelist(methods=["POST"])
-def download_stock_count_template(warehouse=None, include_zero_stock=0, file_type="xlsx"):
-	frappe.has_permission("Stock Reconciliation", "create", throw=True)
+def download_stock_count_template(
+	warehouse=None,
+	include_zero_stock=0,
+	file_type="xlsx",
+	company=None,
+	posting_date=None,
+	posting_time=None,
+):
 	warehouse = cstr(warehouse).strip()
-	if not warehouse:
-		frappe.throw(_("Warehouse is required."))
-	rows = build_count_rows(warehouse, cint(include_zero_stock))
+	assert_sr_access("create", warehouse=warehouse, company=company, require_warehouse=True)
+	rows = build_count_rows(
+		warehouse,
+		cint(include_zero_stock),
+		posting_date=posting_date,
+		posting_time=posting_time,
+	)
 	file_type = file_type if file_type in ("xlsx", "csv") else "xlsx"
 	name = "Stock_Count_{0}_{1}".format(frappe.scrub(warehouse), nowdate().replace("-", ""))
 	from frappe.desk.utils import provide_binary_file
@@ -450,7 +479,7 @@ def parse_count_content(content, filename):
 # ---------------------------------------------------------------------------
 
 
-def validate_count_rows(parsed, company, posting_date=None, posting_time=None):
+def validate_count_rows(parsed, company, posting_date=None, posting_time=None, set_posting_time=0):
 	"""parsed (hasil parse_count_content, atau dict bentuk sama) → baris grid
 	SIAP PAKAI untuk tabel items form Stock Reconciliation (W26). TIDAK membuat
 	dokumen — klien mengisi grid-nya sendiri (review + Submit tetap manual).
@@ -460,8 +489,8 @@ def validate_count_rows(parsed, company, posting_date=None, posting_time=None):
 	(multicompany-safe): setiap gudang wajib milik company dokumen.
 
 	Setiap kolom turunan (custom W23 + qty/valuation_rate native) dihitung
-	server-side di sini — matematika mengikuti hook apply_sr_inventory_uom
-	(satu jalur konversi yang teruji); saat draft disimpan, hook menghitung
+	server-side di sini — matematika mengikuti sr_uom.apply_to_doc
+	(satu jalur konversi yang teruji); saat draft disimpan, konversi menghitung
 	ulang nilai yang sama. Ledger dibaca pada posting_date/posting_time yang
 	DIBERIKAN (mirror native get_items) supaya SR backdated tetap benar."""
 	company = cstr(company).strip()
@@ -500,19 +529,12 @@ def validate_count_rows(parsed, company, posting_date=None, posting_time=None):
 			fields=["name", "company", "is_group", "disabled"],
 		)
 	}
-	conv_needed = {
-		(r["item_code"], r["uom"])
+	pairs = [
+		(r["item_code"], r["uom"], items[r["item_code"]].stock_uom)
 		for r in rows
-		if items.get(r["item_code"]) and r["uom"] != items[r["item_code"]].stock_uom
-	}
-	factors = {}
-	if conv_needed:
-		for d in frappe.get_all(
-			"UOM Conversion Detail",
-			filters={"parent": ("in", sorted({c[0] for c in conv_needed}))},
-			fields=["parent", "uom", "conversion_factor"],
-		):
-			factors[(d.parent, d.uom)] = flt(d.conversion_factor)
+		if items.get(r["item_code"]) and r.get("uom")
+	]
+	factors = resolve_factors(pairs)
 
 	seen = set()
 	# Semua nilai r[...] berasal dari file upload → escape sebelum masuk pesan
@@ -572,16 +594,14 @@ def validate_count_rows(parsed, company, posting_date=None, posting_time=None):
 		if not r["uom"]:
 			errors.append(_("Row {0}: UOM is required when Counted Qty is filled.").format(n))
 			continue
-		factor = 1.0
-		if r["uom"] != item.stock_uom:
-			factor = factors.get((item.name, r["uom"]))
-			if not factor:
-				errors.append(
-					_(
-						"Row {0}: UOM {1} is not valid for Item {2}. Use the Stock UOM or add it to the item's UOM conversion table."
-					).format(n, frappe.bold(escape_html(r["uom"])), frappe.bold(item.name))
-				)
-				continue
+		factor = factors.get((item.name, r["uom"]))
+		if not factor:
+			errors.append(
+				_(
+					"Row {0}: UOM {1} is not valid for Item {2}. Use the Stock UOM or add it to the item's UOM conversion table."
+				).format(n, frappe.bold(escape_html(r["uom"])), frappe.bold(item.name))
+			)
+			continue
 		key = (item.name, r["warehouse"])
 		if key in seen:
 			errors.append(
@@ -642,26 +662,45 @@ def validate_count_rows(parsed, company, posting_date=None, posting_time=None):
 			)
 		return ledger_cache[key]
 
+	prec = precisions()
 	kept, matched = [], 0
 	for r in rows:
 		current, system_rate = ledger_snapshot(r["item_code"], r["warehouse"])
-		before = flt(current) / r["_factor"]
-		# Toleransi 0.0005 (di bawah presisi 3 desimal kolom before): pembulatan
-		# bisa membuat qty "berubah" versi parse ternyata identik versi native —
-		# native remove_items_with_no_change akan membuangnya juga saat simpan.
-		# Strip di sini supaya baris tsb tak pernah sampai ke grid; tanpa ini,
-		# file yang seluruhnya cocok melempar EmptyStockReconciliationItemsError
-		# mentah di form.
-		if r["rate"] is None and abs(flt(r["counted"]) - flt(before)) < 0.0005:
+		factor = r["_factor"]
+		counted = flt(r["counted"])
+		rate = r["rate"]
+		item = items[r["item_code"]]
+
+		computed = compute_row(
+			factor=factor,
+			ledger_qty=current,
+			qty_after=counted,
+			rate_per_uom=rate,
+			qty=current,
+			valuation_rate=(None if rate is not None else (system_rate or None)),
+			prec=prec,
+			stock_uom=item.stock_uom,
+		)
+
+		qty_matches = flt(computed["qty"], prec["qty"]) == flt(current, prec["qty"])
+		rate_matches = (
+			rate is None
+			or flt(computed["valuation_rate"], prec["valuation_rate"])
+			== flt(system_rate, prec["valuation_rate"])
+		)
+		if qty_matches and rate_matches:
 			matched += 1
 			continue
+
 		if not current and flt(r["counted"]) > 0 and r["rate"] is None:
 			warnings.append(
 				_(
 					"Row {0}: Item {1} has zero stock. Fill Valuation Rate (as per UOM) or it cannot be submitted."
 				).format(r["row_no"], frappe.bold(escape_html(r["item_code"])))
 			)
-		r["_snapshot"] = (current, system_rate, before)
+
+		r["_snapshot"] = (current, system_rate)
+		r["_computed"] = computed
 		kept.append(r)
 
 	stats = {
@@ -681,34 +720,27 @@ def validate_count_rows(parsed, company, posting_date=None, posting_time=None):
 	)
 	grid_rows = []
 	for r in kept:
-		current, system_rate, before = r["_snapshot"]
-		factor = r["_factor"]
-		counted = flt(r["counted"])
+		current, system_rate = r["_snapshot"]
+		computed = r["_computed"]
+		item = items[r["item_code"]]
 		row = {
 			"item_code": r["item_code"],
-			"item_name": items[r["item_code"]].item_name or r["item_code"],
+			"item_name": item.item_name or r["item_code"],
 			"warehouse": r["warehouse"],
-			"stock_uom": items[r["item_code"]].stock_uom,
+			"stock_uom": item.stock_uom,
 			SR_UOM_FIELD: r["uom"],
-			SR_FACTOR_FIELD: factor,
+			SR_FACTOR_FIELD: computed[SR_FACTOR_FIELD],
 			"current_qty": current,
 			"current_valuation_rate": system_rate,
-			SR_BEFORE_FIELD: flt(before, 3),
-			SR_AFTER_FIELD: counted,
-			SR_DIFF_FIELD: flt(counted - flt(before, 3), 3),
-			# native qty (stock UOM) & valuation_rate — matematika hook W23.
-			# Rate kosong = saldo ledger (prefill gaya native fetch); saldo-0 →
-			# None (bukan 0 eksplisit) supaya native backfill saat submit,
-			# bukan "Valuation Rate required".
-			"qty": flt(counted * factor),
-			"valuation_rate": flt(r["rate"] / factor) if r["rate"] is not None else (system_rate or None),
+			SR_BEFORE_FIELD: computed[SR_BEFORE_FIELD],
+			SR_AFTER_FIELD: computed[SR_AFTER_FIELD],
+			SR_DIFF_FIELD: computed[SR_DIFF_FIELD],
+			"qty": computed["qty"],
+			"valuation_rate": computed["valuation_rate"],
 			"use_serial_batch_fields": use_serial_batch_fields,
 		}
-		if r["rate"] is not None:
-			# Kolom review W23 ikut diisi bila file memberi rate eksplisit —
-			# hook menghitung ulang rate/factor yang identik saat simpan
-			# (rate ≠ 0 lolos guard zero-storage-nya).
-			row[SR_RATE_FIELD] = r["rate"]
+		if computed[SR_RATE_FIELD] is not None:
+			row[SR_RATE_FIELD] = computed[SR_RATE_FIELD]
 		grid_rows.append(row)
 
 	stats["added"] = len(grid_rows)
@@ -717,11 +749,20 @@ def validate_count_rows(parsed, company, posting_date=None, posting_time=None):
 
 
 @frappe.whitelist(methods=["POST"])
-def upload_stock_count(filename=None, data=None, company=None, posting_date=None, posting_time=None):
+def upload_stock_count(
+	filename=None,
+	data=None,
+	company=None,
+	posting_date=None,
+	posting_time=None,
+	set_posting_time=0,
+):
 	"""File count (base64 murni atau data URL dari FileUploader as_dataurl) +
 	konteks dokumen (company, posting date/time) → dict baris grid untuk form
 	SR. TIDAK membuat dokumen (W26)."""
-	frappe.has_permission("Stock Reconciliation", "create", throw=True)
+	# Early role-only precheck before any base64 decode or file parsing
+	assert_sr_access("create")
+
 	filename = cstr(filename).strip()
 	data = cstr(data).strip()
 	if not filename or not data:
@@ -745,4 +786,22 @@ def upload_stock_count(filename=None, data=None, company=None, posting_date=None
 			)
 		)
 	parsed = parse_count_content(content, filename)
-	return validate_count_rows(parsed, company, posting_date, posting_time)
+
+	# Preflight all warehouse contexts before any ledger evaluation
+	rows = (parsed or {}).get("rows") or []
+	for r in rows:
+		wh = cstr(r.get("warehouse")).strip()
+		if not wh:
+			frappe.throw(_("A permitted warehouse is required."), frappe.PermissionError)
+
+	imported_warehouses = sorted({cstr(r.get("warehouse")).strip() for r in rows})
+	for wh in imported_warehouses:
+		assert_sr_access("create", warehouse=wh, company=company, require_warehouse=True)
+
+	return validate_count_rows(
+		parsed,
+		company,
+		posting_date=posting_date,
+		posting_time=posting_time,
+		set_posting_time=cint(set_posting_time),
+	)

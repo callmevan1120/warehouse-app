@@ -2,11 +2,21 @@
 
 Head: 2026-11-18 — **Bugfixes skip-dry & restyle biru soft** (uncommitted): (1) ROOT FIX `pack_all` (packing.py): saat skip_packing_dry, item Dry di DN di-set `packed_qty = qty` (`_mark_dry_items_packed` via `_dry_item_codes`) di kedua jalur (idempotency & slip baru) — sebelumnya Dry tidak pernah terpack → fully_packed false → status tetap "Belum Dikemas" & tombol submit DN disabled. (2) PackingPanel: klasifikasi Dry/Frozen dipisah dari filter skip (`dryItemsAll`) agar item Dry tidak salah masuk kartu Frozen; tombol kembali → "Kembali ke Picking List". (3) PackingSlipPage: kode `sheetTab`/`defineExpose` nyasar di luar `<script>` (halaman tab Packing error diam-diam — kosong & cetak tak respon) → dipindah ke dalam script. (4) Restyle: SheetCard hijau → **biru soft** (#dcebf7/#9dbdd8), tombol "Cetak Packing List" & tab Frozen kuning → biru soft. Verifikasi: pack_all WFR-2026-00004 → semua packed_qty=qty, tests 145/145 OK, build OK, HTML gabungan endpoint OK. Riwayat: Skip Packing Slip Dry + stepper 3 langkah (draft DN auto-create) tetap uncommitted.
 
-## Active task (2026-11-19)
+## Status (2026-11-19)
 
-- Reconcile PR #3 with `upstream/main` at `4f20ea3` on `fix/fulfillment-pr3-conflicts`.
-- Keep the PR #3 branch unchanged while resolving conflicts. Do not merge into upstream `main` until tests and the frontend build pass.
+- Reconciled PR #3 with `upstream/main` at `4f20ea3` on `fix/fulfillment-pr3-conflicts`. The original `feat/fulfillment-stage-tabs` branch and PR #3 remain unchanged.
+- This branch keeps the stage-tab UI. The earlier stacked one-scroll layout is deferred to a separate change.
+- The replacement branch is local and not pushed. PR #3 remains open because this session cannot close GitHub pull requests.
 
+## Known issues
+
+- Python Stock Reconciliation unit tests could not run because the available test container lacks `production_app/tests/frappe_stub.py`. The SR client Node suite and upstream integration gates passed.
+- The upstream W49 POSNext adapter (H3) remains a production deployment blocker.
+
+## Upstream status carried forward (2026-11-06)
+
+- W49 stock-count work has H1, H2, M4, and M5 fixes committed. The POSNext adapter (H3) remains open. Do not deploy that path until the adapter, paired release, cloud check, and backup review are complete.
+- Full upstream history remains in merge parent `4f20ea3`, `TASKS.md`, and the linked proof documents.
 
 ## Current
 
@@ -43,15 +53,20 @@ Head: 2026-11-18 — **Bugfixes skip-dry & restyle biru soft** (uncommitted): (1
 - Unit tests: 98/98 tests PASS in 0.021s.
 - `erp.localhost` migration: 0 errors; `get_order_queue` loads 411 production SOs without a single exception.
 - Frontend: built cleanly (`npm run build`), served HTTP 200 on port 8080.
+- Conflict sync: 146 fulfillment unit tests, 1 upgrade regression, 14 frontend tests, 82 SR client tests, Vite build, `bench migrate`, and W54/W49 gates passed on `fulfillment.localhost`.
 
 ## Next
 
-1. User review editor baru /gudang/packing-slips (reload browser, build baru sudah terpasang).
-2. Push hanya setelah persetujuan eksplisit.
-3. Testing end-to-end (SO → pick list → DN draft → packing slip → review/kirim) pakai SO dummy `po_no` = `DUMMY-SEED` (2026-11-17): `SORD-JURI-261117001..004` (2 dry, 1 frozen, 1 campuran) — dibuat via `seed_dummy_so.py`, semua baris di gudang company JURI dengan stok riil (pick list tidak kena STOCK_SHORTAGE).
+1. Review and approve pushing `fix/fulfillment-pr3-conflicts` to the fork. Close PR #3 before opening its replacement.
+2. Resolve the W49 POSNext adapter blocker before any production deployment.
+3. Run the fulfillment end-to-end flow on the disposable site after the branch review.
 
 ## Constraints
 
 - Do not edit core Frappe/ERPNext; do not force native documents through custom fields.
 - `fulfillment.localhost` is disposable; `erp.localhost`/`1oktober2026` are not mutation targets.
 - Commit locally only; push/merge requires separate authorization.
+
+## Changelog
+
+- 2026-11-19: Reconciled PR #3 with current upstream on a replacement branch. No push, PR edit, or production deployment was made.

@@ -154,7 +154,7 @@ def submit_delivery_note(
 
 	if enable_packing_slip and require_all_packed:
 		check_items = [it for it in dn.items if it.item_code not in dry_items] if skip_dry else dn.items
-		if check_items and not all(flt(item.packed_qty) >= flt(item.qty) for item in check_items):
+		if not dn.items or (check_items and not all(flt(item.packed_qty) >= flt(item.qty) for item in check_items)):
 			submitted_slips = frappe.get_all(
 				"Packing Slip",
 				filters={"delivery_note": dn.name, "docstatus": 1},
@@ -167,7 +167,7 @@ def submit_delivery_note(
 				dn.reload()
 
 			check_items = [it for it in dn.items if it.item_code not in dry_items] if skip_dry else dn.items
-			if check_items and not all(flt(item.packed_qty) >= flt(item.qty) for item in check_items):
+			if not dn.items or (check_items and not all(flt(item.packed_qty) >= flt(item.qty) for item in check_items)):
 				raise FulfillmentError(
 					"DN_NOT_FULLY_PACKED",
 					"All Delivery Note items must be packed before submit.",

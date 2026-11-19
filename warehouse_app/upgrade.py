@@ -376,18 +376,21 @@ CLIENT_SCRIPT_MATERIAL_REQUEST = SCRIPT_MARKER + """ — default row UOM on Mate
 # Kolom UOM di baris Stock Reconciliation: hitung stok dalam UOM pilihan
 # baris (default = Default Inventory UOM item, W21). Native qty &
 # valuation_rate tetap sumber kebenaran ledger — dikonversi server-side oleh
-# warehouse_app.inventory_uom.apply_sr_inventory_uom (before_validate). Field
+# warehouse_app.sr_uom.apply_to_doc. Field
 # kosong = native murni; client script di-gate role (SR_GATE_ROLES). W32:
 # kolom native Quantity & Valuation Rate disembunyikan dari grid utk role
 # gate — input pemilik user = kolom per-UOM.
 
 SR_SCRIPT_MARKER = "// warehouse_app W23 stock-reconciliation-uom"
-SR_UOM_FIELD = "custom_uom"
-SR_FACTOR_FIELD = "custom_conversion_factor"
-SR_BEFORE_FIELD = "custom_qty_before"
-SR_AFTER_FIELD = "custom_qty_after"
-SR_RATE_FIELD = "custom_valuation_rate_per_uom"
-SR_DIFF_FIELD = "custom_qty_difference_per_uom"
+from warehouse_app.sr_uom import (
+    SR_AFTER_FIELD,
+    SR_BEFORE_FIELD,
+    SR_CONFIRMATION_FIELD,
+    SR_DIFF_FIELD,
+    SR_FACTOR_FIELD,
+    SR_RATE_FIELD,
+    SR_UOM_FIELD,
+)
 
 SR_FIELD_SPECS = [
     {
@@ -451,6 +454,17 @@ SR_FIELD_SPECS = [
         "insert_after": SR_BEFORE_FIELD,
         "description": "Counted difference (Qty After − Qty Before) in the selected UOM.",
     },
+    {
+        "dt": "Stock Reconciliation Item",
+        "fieldname": SR_CONFIRMATION_FIELD,
+        "label": "Count Confirmation",
+        "fieldtype": "Data",
+        "hidden": 1,
+        "no_copy": 1,
+        "read_only": 1,
+        "insert_after": SR_DIFF_FIELD,
+        "description": "Deterministic context confirmation token for counted row.",
+    },
 ]
 
 # Role gate: native ERPNext saja (keputusan user 2026-09-29 — role custom
@@ -477,28 +491,34 @@ CLIENT_SCRIPT_STOCK_RECONCILIATION = SR_SCRIPT_MARKER + """ — UOM columns on S
 		return SR_GATE_ROLES.some((role) => frappe.user.has_role(role));
 	}
 
-		// use_serial_batch_fields sengaja TIDAK di-skip: form native menyalakan
-		// flag itu di row baru walau item tak ber-serial/batch — konversi aman
-		// selama serial/bundle kosong. batch_no (direct field) juga TIDAK
-		// di-skip sejak W31: baris batch langsung dikonversi seperti baris
-		// biasa; hanya serial_no / serial_and_batch_bundle yang passthrough.
-		function skip_row(row) {
-			return !!(row.serial_no || row.serial_and_batch_bundle);
-		}
+	// use_serial_batch_fields sengaja TIDAK di-skip: form native menyalakan
+	// flag itu di row baru walau item tak ber-serial/batch — konversi aman
+	// selama serial/bundle kosong. batch_no (direct field) juga TIDAK
+	// di-skip sejak W31: baris batch langsung dikonversi seperti baris
+	// biasa; hanya serial_no / serial_and_batch_bundle yang passthrough.
+	function skip_row(row) {
+		return !!(row.serial_no || row.serial_and_batch_bundle);
+	}
 
 	// Default UOM = the item's Default Inventory UOM (W21). Seeding the field
 	// only — the custom_uom handler resolves factor/qty from there.
-	function apply_default_uom(frm, cdt, cdn) {
-		const row = locals[cdt][cdn];
+	// fallback_stock: new rows only — on refresh it would re-seed old native draft rows and overwrite their qty
+	function apply_default_uom(frm, cdt, cdn, fallback_stock, expected_item, req_id) {
+		const row = locals[cdt] && locals[cdt][cdn];
 		if (!row || !row.item_code || row.custom_uom || skip_row(row)) return;
-		frappe.db
-			.get_value("Item", row.item_code, "custom_default_inventory_unit_of_measure")
+		const item = expected_item || row.item_code;
+		if (expected_item && row.item_code !== expected_item) return;
+		return frappe.db
+			.get_value("Item", item, ["custom_default_inventory_unit_of_measure", "stock_uom"])
 			.then((r) => {
-				const target = r.message && r.message.custom_default_inventory_unit_of_measure;
-				const live = locals[cdt][cdn];
+				if (req_id != null && request_ids.get(cdn) !== req_id) return;
+				const live = locals[cdt] && locals[cdt][cdn];
 				// re-guard: refresh may fire several promises in parallel
+				if (!live || live.item_code !== item || live.custom_uom || skip_row(live)) return;
+				const m = r.message || {};
+				const target = m.custom_default_inventory_unit_of_measure || (fallback_stock && m.stock_uom);
 				if (!target || !live || live.custom_uom || skip_row(live)) return;
-				frappe.model.set_value(cdt, cdn, "custom_uom", target);
+				return frappe.model.set_value(cdt, cdn, "custom_uom", target);
 			});
 	}
 
@@ -513,171 +533,215 @@ CLIENT_SCRIPT_STOCK_RECONCILIATION = SR_SCRIPT_MARKER + """ — UOM columns on S
 		});
 	}
 
-	// Whitelist client: native get_conversion_factor falls back to 1.0 for UOMs
-	// outside the item's table — reject those before any math happens (server
-	// hook stays the hard guard). Sumber: frappe.client.get Item (read Item
-	// dimiliki role stock) membawa tabel uoms; frappe.db.get_list pada child
-	// table istable 403 utk non-Administrator dan promisenya menggantung —
-	// JANGAN pakai get_list child di sini.
-	const UOM_CACHE = {};
-	function allowed_uoms(item_code) {
-		if (UOM_CACHE[item_code]) return Promise.resolve(UOM_CACHE[item_code]);
-		return Promise.all([
-			frappe.db.get_value("Item", item_code, "stock_uom"),
-			frappe.xcall("frappe.client.get", { doctype: "Item", name: item_code }),
-		])
-			.then(([iv, doc]) => {
-				const list = [iv.message.stock_uom].concat((doc.uoms || []).map((r) => r.uom));
-				UOM_CACHE[item_code] = list;
-				return list;
-			})
-			.catch(() => null);
+	const syncing_rows = new Set();
+	const request_ids = new Map();
+
+	function round(v, p) {
+		return flt(v, p);
 	}
 
-	function apply_uom(frm, cdt, cdn) {
-		const row = locals[cdt][cdn];
+	function is_empty(val) {
+		return val == null || val === "";
+	}
+
+	function same_value(a, b) {
+		if (is_empty(a) && is_empty(b)) return true;
+		if (typeof a === "number" || typeof b === "number") {
+			return Math.abs(flt(a) - flt(b)) <= 1e-9;
+		}
+		return a === b;
+	}
+
+	function values_differ(a, b) {
+		return !same_value(a, b);
+	}
+
+	function resolve_val_rate(row) {
+		if (!row) return null;
+		return is_empty(row.valuation_rate) ? row.current_valuation_rate : row.valuation_rate;
+	}
+
+	function snapshot_matches(live, frm, snapshot, opts) {
+		if (!live || !frm || !frm.doc) return false;
+		return (
+			live.item_code === snapshot.item_code &&
+			live.warehouse === snapshot.warehouse &&
+			(live.batch_no || null) === snapshot.batch_no &&
+			live.custom_uom === snapshot.uom &&
+			(!!opts?.omit_qty_after || same_value(live.custom_qty_after, snapshot.qty_after)) &&
+			(!!opts?.omit_rate_per_uom || same_value(live.custom_valuation_rate_per_uom, snapshot.rate_per_uom)) &&
+			same_value(live.qty, snapshot.qty) &&
+			same_value(resolve_val_rate(live), snapshot.valuation_rate) &&
+			(live.allow_zero_valuation_rate ? 1 : 0) === snapshot.allow_zero &&
+			frm.doc.posting_date === snapshot.posting_date &&
+			frm.doc.posting_time === snapshot.posting_time
+		);
+	}
+
+	function sync_row(frm, cdt, cdn, opts) {
+		const row = locals[cdt] && locals[cdt][cdn];
 		if (!row || skip_row(row)) return;
-		if (!row.custom_uom || !row.item_code) {
-			// UOM cleared = back to native-unset state: blank the derived columns
-			// and unset native qty/valuation_rate — native treats an empty qty as
-			// "keep current stock"; a stale 0 or stale converted value would
-			// silently reconcile the bin on save.
-			frappe.model.set_value(cdt, cdn, "custom_conversion_factor", "");
-			frappe.model.set_value(cdt, cdn, "custom_qty_before", "");
-			frappe.model.set_value(cdt, cdn, "custom_qty_after", "");
-			frappe.model.set_value(cdt, cdn, "custom_qty_difference_per_uom", "");
-			frappe.model.set_value(cdt, cdn, "custom_valuation_rate_per_uom", "");
-			frappe.model.set_value(cdt, cdn, "qty", null);
-			frappe.model.set_value(cdt, cdn, "valuation_rate", null);
+
+		// Invalidate any older in-flight requests on every edit to this row
+		const req_id = (request_ids.get(cdn) || 0) + 1;
+		request_ids.set(cdn, req_id);
+
+		const posting_date = frm.doc && frm.doc.posting_date;
+		const posting_time = frm.doc && frm.doc.posting_time;
+
+		// Incomplete row guard: do not call endpoint or clear user values without required context
+		if (
+			!row.item_code ||
+			!row.warehouse ||
+			!row.custom_uom ||
+			!posting_date ||
+			!posting_time
+		) {
 			return;
 		}
-		allowed_uoms(row.item_code).then((allowed) => {
-			const live = locals[cdt][cdn];
-			if (!live || live.custom_uom !== row.custom_uom) return; // stale resolve
-			if (allowed && allowed.indexOf(live.custom_uom) === -1) {
-				frappe.msgprint(
-					__(
-						"UOM {0} is not valid for Item {1}: use the Stock UOM or add it to the item's UOM Conversion table.",
-						[live.custom_uom, live.item_code]
-					)
-				);
-				frappe.model.set_value(cdt, cdn, "custom_uom", "");
-				return;
-			}
-			frappe.xcall("erpnext.stock.get_item_details.get_conversion_factor", {
-				item_code: live.item_code,
-				uom: live.custom_uom,
-			}).then((res) => {
-				const factor = flt(res && res.conversion_factor);
-				if (!factor) return; // server-side validation rejects it on save
-				frappe.model.set_value(cdt, cdn, "custom_conversion_factor", factor).then(() => {
-					const cur = locals[cdt][cdn];
-					if (!cur) return;
-					const before = flt(cur.current_qty) / factor;
-					frappe.model
-						.set_value(cdt, cdn, "custom_qty_before", before)
-						// recount starts from current stock in the chosen UOM; the
-						// custom_qty_after handler drives the native qty
-						.then(() => frappe.model.set_value(cdt, cdn, "custom_qty_after", before))
-						// explicit sync: native qty remains the ledger's source of truth
-						.then(() => frappe.model.set_value(cdt, cdn, "qty", flt(cur.current_qty)))
-						.then(() => {
-							const r = locals[cdt][cdn];
-							if (!r) return;
-							const has_rate =
-								r.custom_valuation_rate_per_uom != null &&
-								r.custom_valuation_rate_per_uom !== "";
-							if (!has_rate && flt(r.current_valuation_rate)) {
-								// backfill: rate cell empty & system rate exists; fetch rows arrive pre-filled
-								frappe.model.set_value(
-									cdt,
-									cdn,
-									"custom_valuation_rate_per_uom",
-									flt(r.current_valuation_rate) * factor
-								);
-							} else if (has_rate) {
-								// pending-rate drive: rate typed before factor arrived; preserves explicit 0
-								frappe.model.set_value(
-									cdt,
-									cdn,
-									"valuation_rate",
-									flt(r.custom_valuation_rate_per_uom) / factor
-								);
-							}
-						});
+
+		const snapshot = {
+			item_code: row.item_code,
+			warehouse: row.warehouse,
+			batch_no: row.batch_no || null,
+			uom: row.custom_uom,
+			qty_after: row.custom_qty_after,
+			rate_per_uom: row.custom_valuation_rate_per_uom,
+			qty: row.qty,
+			valuation_rate: resolve_val_rate(row),
+			posting_date: posting_date,
+			posting_time: posting_time,
+			allow_zero: row.allow_zero_valuation_rate ? 1 : 0,
+		};
+
+		const args = {
+			item_code: snapshot.item_code,
+			warehouse: snapshot.warehouse,
+			batch_no: snapshot.batch_no,
+			posting_date: snapshot.posting_date,
+			posting_time: snapshot.posting_time,
+			uom: snapshot.uom,
+			qty: snapshot.qty,
+			valuation_rate: snapshot.valuation_rate,
+			allow_zero_valuation_rate: snapshot.allow_zero,
+		};
+		if (!opts || !opts.omit_qty_after) {
+			args.qty_after = snapshot.qty_after;
+		}
+		if (!opts || !opts.omit_rate_per_uom) {
+			args.rate_per_uom = snapshot.rate_per_uom;
+		}
+
+		return frappe
+			.xcall("warehouse_app.warehouse_app.stock_reconciliation.compute_row", args)
+			.then((reply) => {
+				if (request_ids.get(cdn) !== req_id) return;
+				const live = locals[cdt] && locals[cdt][cdn];
+				if (!snapshot_matches(live, frm, snapshot, opts)) return;
+
+				syncing_rows.add(cdn);
+				const promises = [];
+				for (const [key, val] of Object.entries(reply || {})) {
+					if (values_differ(live[key], val)) {
+						promises.push(frappe.model.set_value(cdt, cdn, key, val));
+					}
+				}
+				return Promise.all(promises).finally(() => {
+					syncing_rows.delete(cdn);
 				});
+			})
+			.catch(() => {
+				if (request_ids.get(cdn) !== req_id) return;
+				const live = locals[cdt] && locals[cdt][cdn];
+				if (!snapshot_matches(live, frm, snapshot, opts)) return;
+
+				return frappe.model.set_value(cdt, cdn, "custom_uom", "");
 			});
-		});
 	}
 
 	frappe.ui.form.on("Stock Reconciliation Item", {
 		item_code(frm, cdt, cdn) {
 			if (!enabled()) return;
-			frappe.after_ajax(() => apply_default_uom(frm, cdt, cdn));
-		},
-		custom_uom(frm, cdt, cdn) {
-			if (!enabled()) return;
-			apply_uom(frm, cdt, cdn);
-		},
-		custom_qty_after(frm, cdt, cdn) {
-			if (!enabled()) return;
-			const row = locals[cdt][cdn];
-			if (!row || !row.custom_uom || skip_row(row)) return;
-			const factor = flt(row.custom_conversion_factor);
-			if (!factor) return;
-			// the native qty handler computes amount/quantity_difference
-			frappe.model.set_value(cdt, cdn, "qty", flt(row.custom_qty_after) * factor);
-			frappe.model.set_value(
-				cdt,
-				cdn,
-				"custom_qty_difference_per_uom",
-				flt(flt(row.custom_qty_after) - flt(row.custom_qty_before))
-			);
-		},
-		// native refetches current_qty (mis. ganti warehouse) setelah resync qty —
-		// turunkan ulang before dari saldo baru sebelum diff dihitung, kalau tidak
-		// diff live = after baru − before lama (campuran salah).
-		current_qty(frm, cdt, cdn) {
-			if (!enabled()) return;
-			const row = locals[cdt][cdn];
-			if (!row || !row.custom_uom || skip_row(row)) return;
-			const factor = flt(row.custom_conversion_factor);
-			if (!factor || row.current_qty == null) return;
-			frappe.model
-				.set_value(cdt, cdn, "custom_qty_before", flt(row.current_qty) / factor)
+			const row = locals[cdt] && locals[cdt][cdn];
+			const req_id = (request_ids.get(cdn) || 0) + 1;
+			request_ids.set(cdn, req_id);
+
+			const expected_item = row && row.item_code;
+
+			syncing_rows.add(cdn);
+			const reset_promises = [
+				frappe.model.set_value(cdt, cdn, "custom_uom", ""),
+				frappe.model.set_value(cdt, cdn, "custom_conversion_factor", ""),
+				frappe.model.set_value(cdt, cdn, "custom_qty_before", ""),
+				frappe.model.set_value(cdt, cdn, "custom_qty_after", ""),
+				frappe.model.set_value(cdt, cdn, "custom_qty_difference_per_uom", ""),
+				frappe.model.set_value(cdt, cdn, "custom_valuation_rate_per_uom", ""),
+			];
+
+			return Promise.all(reset_promises)
+				.finally(() => {
+					syncing_rows.delete(cdn);
+				})
 				.then(() => {
-					const cur = locals[cdt][cdn];
-					if (!cur) return; // row re-key saat refresh grid
-					frappe.model.set_value(
-						cdt,
-						cdn,
-						"custom_qty_difference_per_uom",
-						flt(flt(cur.custom_qty_after) - flt(cur.custom_qty_before))
-					);
+					if (!expected_item) return;
+					return new Promise((resolve) => {
+						frappe.after_ajax(() => {
+							if (request_ids.get(cdn) !== req_id) return resolve();
+							const live = locals[cdt] && locals[cdt][cdn];
+							if (!live || live.item_code !== expected_item || skip_row(live)) return resolve();
+							resolve(apply_default_uom(frm, cdt, cdn, true, expected_item, req_id));
+						});
+					});
 				});
 		},
+		custom_uom(frm, cdt, cdn) {
+			if (!enabled() || syncing_rows.has(cdn)) return;
+			const row = locals[cdt] && locals[cdt][cdn];
+			if (!row || skip_row(row)) return;
+			if (!row.custom_uom || !row.item_code) {
+				const req_id = (request_ids.get(cdn) || 0) + 1;
+				request_ids.set(cdn, req_id);
+				return Promise.all([
+					frappe.model.set_value(cdt, cdn, "custom_conversion_factor", ""),
+					frappe.model.set_value(cdt, cdn, "custom_qty_before", ""),
+					frappe.model.set_value(cdt, cdn, "custom_qty_after", ""),
+					frappe.model.set_value(cdt, cdn, "custom_qty_difference_per_uom", ""),
+					frappe.model.set_value(cdt, cdn, "custom_valuation_rate_per_uom", ""),
+					frappe.model.set_value(cdt, cdn, "qty", null),
+					frappe.model.set_value(cdt, cdn, "valuation_rate", null),
+				]);
+			}
+			return sync_row(frm, cdt, cdn, { omit_qty_after: true, omit_rate_per_uom: true });
+		},
+		custom_qty_after(frm, cdt, cdn) {
+			if (!enabled() || syncing_rows.has(cdn)) return;
+			return sync_row(frm, cdt, cdn);
+		},
 		custom_valuation_rate_per_uom(frm, cdt, cdn) {
-			if (!enabled()) return;
-			const row = locals[cdt][cdn];
-			const rate = row && row.custom_valuation_rate_per_uom;
-			if (!row || !row.custom_uom || skip_row(row)) return;
-			const factor = flt(row.custom_conversion_factor);
-			// 0 is a valid rate (real revaluation) — only empty passes through
-			if (!factor || rate == null || rate === "") return;
-			frappe.model.set_value(cdt, cdn, "valuation_rate", flt(rate) / factor);
+			if (!enabled() || syncing_rows.has(cdn)) return;
+			return sync_row(frm, cdt, cdn);
+		},
+		warehouse(frm, cdt, cdn) {
+			if (!enabled() || syncing_rows.has(cdn)) return;
+			return sync_row(frm, cdt, cdn);
+		},
+		batch_no(frm, cdt, cdn) {
+			if (!enabled() || syncing_rows.has(cdn)) return;
+			return sync_row(frm, cdt, cdn);
+		},
+		current_qty(frm, cdt, cdn) {
+			if (!enabled() || syncing_rows.has(cdn)) return;
+			return sync_row(frm, cdt, cdn);
 		},
 		qty(frm, cdt, cdn) {
-			if (!enabled()) return;
-			const row = locals[cdt][cdn];
+			if (!enabled() || syncing_rows.has(cdn)) return;
+			const row = locals[cdt] && locals[cdt][cdn];
 			if (!row || !row.custom_uom || skip_row(row)) return;
 			const factor = flt(row.custom_conversion_factor);
 			if (!factor) return;
-			const expected = flt(row.custom_qty_after) * factor;
-			// anti ping-pong: our own custom_qty_after handler lands exactly on
-			// expected; a mismatch means the change came from outside (barcode
-			// scan +1, manual edit on the native qty field) -> resync the column
-			if (Math.abs(flt(row.qty) - expected) > 1e-6) {
-				frappe.model.set_value(cdt, cdn, "custom_qty_after", flt(row.qty) / factor);
+			const target = round(flt(row.qty) / factor, 3);
+			if (target !== round(row.custom_qty_after, 3)) {
+				return frappe.model.set_value(cdt, cdn, "custom_qty_after", target);
 			}
 		},
 	});
@@ -1043,6 +1107,82 @@ PS_VEHICLE_FIELD_SPEC = {
     "fieldtype": "Data",
     "label": "Vehicle No",
     "insert_after": "custom_driver",
+}
+
+# Installer patch SerialBatchPackageSelector — sama persis disematkan di script
+# Pick List DAN Stock Entry (dialog batch/serial dibuka dari kedua form);
+# flag proto.__w31 menjaga install tunggal walau kedua script dimuat bersama.
+# Prinsip: dialog bicara dalam UOM BARIS (target qty, qty per batch, input
+# scan +1), tapi entries yang ditulis ke bundle TETAP SATUAN STOCK karena
+# server memvalidasi total bundle == stock_qty baris
+# (serial_and_batch_bundle.validate_quantity).
+PL_RUN_FIELD_SPEC = {
+    "dt": "Pick List",
+    "fieldname": "custom_fulfillment_run",
+    "label": "Fulfillment Run",
+    "fieldtype": "Link",
+    "options": "Warehouse Fulfillment Run",
+    "insert_after": "purpose",
+}
+
+PL_GROUP_FIELD_SPEC = {
+    "dt": "Pick List",
+    "fieldname": "custom_fulfillment_group",
+    "label": "Fulfillment Group",
+    "fieldtype": "Select",
+    "options": "Dry\nFrozen",
+    "insert_after": "custom_fulfillment_run",
+}
+
+# F3/F4: reverse audit links from the native delivery documents to the Run.
+DN_RUN_FIELD_SPEC = {
+    "dt": "Delivery Note",
+    "fieldname": "custom_fulfillment_run",
+    "fieldtype": "Link",
+    "label": "Fulfillment Run",
+    "options": "Warehouse Fulfillment Run",
+    "read_only": 1,
+    "insert_after": "customer",
+}
+
+DN_DRY_PACKAGES_SPEC = {
+    "dt": "Delivery Note",
+    "fieldname": "custom_dry_packages",
+    "fieldtype": "Int",
+    "label": "Dry Packages",
+    "read_only": 1,
+    "default": 0,
+    "insert_after": "custom_fulfillment_run",
+}
+
+DN_FROZEN_PACKAGES_SPEC = {
+    "dt": "Delivery Note",
+    "fieldname": "custom_frozen_packages",
+    "fieldtype": "Int",
+    "label": "Frozen Packages",
+    "read_only": 1,
+    "default": 0,
+    "insert_after": "custom_dry_packages",
+}
+
+DN_TOTAL_PACKAGES_SPEC = {
+    "dt": "Delivery Note",
+    "fieldname": "custom_total_packages",
+    "fieldtype": "Int",
+    "label": "Total Packages",
+    "read_only": 1,
+    "default": 0,
+    "insert_after": "custom_frozen_packages",
+}
+
+PS_RUN_FIELD_SPEC = {
+    "dt": "Packing Slip",
+    "fieldname": "custom_fulfillment_run",
+    "fieldtype": "Link",
+    "label": "Fulfillment Run",
+    "options": "Warehouse Fulfillment Run",
+    "read_only": 1,
+    "insert_after": "delivery_note",
 }
 
 # Installer patch SerialBatchPackageSelector — sama persis disematkan di script
@@ -1517,19 +1657,6 @@ CLIENT_SCRIPTS = [
         "name": "warehouse-app-w21-material-request-uom",
         "dt": "Material Request",
         "script": CLIENT_SCRIPT_MATERIAL_REQUEST,
-    },
-    {
-        "name": "warehouse-app-w23-stock-reconciliation-uom",
-        "dt": "Stock Reconciliation",
-        "script": CLIENT_SCRIPT_STOCK_RECONCILIATION,
-        "marker": SR_SCRIPT_MARKER,
-    },
-    {
-        "name": "warehouse-app-w26-stock-count-import",
-        "dt": "Stock Reconciliation",
-        "script": CLIENT_SCRIPT_SR_FORM,
-        "marker": SR_FORM_SCRIPT_MARKER,
-        "view": "Form",
     },
     {
         "name": "warehouse-app-w31-pick-list-uom",
@@ -3018,31 +3145,1469 @@ def _ensure_custom_field(spec):
 
 
 def retire_client_scripts():
-    """Pensiunkan Client Script versi lama: docs yang skripsnya masih memuat
-    marker yang sudah dihapus dari CLIENT_SCRIPTS (W25 list-view "Import Stock
-    Count" diganti W26 form-view). Idempoten — tanpa docs lama = no-op."""
-    names = frappe.get_all(
+    """Pensiunkan Client Script dan Server Script Stock Reconciliation lama.
+    W23 & W26 (serta Server Script sr_auto_populate_before_after) di-disable
+    (BUKAN didelete) agar riwayat tetap ada dan tidak merusak integritas.
+    Idempoten — tanpa docs lama = no-op."""
+    cs_targets = {"warehouse-app-w23-stock-reconciliation-uom", "warehouse-app-w26-stock-count-import"}
+    for marker in (SR_SCRIPT_MARKER, SR_FORM_SCRIPT_MARKER):
+        found = frappe.get_all(
+            "Client Script",
+            filters={"dt": "Stock Reconciliation", "script": ("like", "%" + marker + "%")},
+            pluck="name",
+        )
+        for name in found:
+            cs_targets.add(name)
+
+    retired = 0
+    for name in sorted(cs_targets):
+        if frappe.db.exists("Client Script", name):
+            doc = frappe.get_doc("Client Script", name)
+            if doc.enabled:
+                doc.enabled = 0
+                doc.flags.ignore_permissions = 1
+                doc.save()
+                retired += 1
+
+    # Disable conflicting Server Script if it exists
+    if frappe.db.exists("Server Script", "sr_auto_populate_before_after"):
+        ss = frappe.get_doc("Server Script", "sr_auto_populate_before_after")
+        if not ss.disabled:
+            ss.disabled = 1
+            ss.flags.ignore_permissions = 1
+            ss.save()
+            retired += 1
+
+    # W25 list-view script (lama): hapus jika masih ada
+    w25_names = frappe.get_all(
         "Client Script",
         filters={"script": ("like", "%" + SR_LIST_SCRIPT_MARKER + "%")},
         pluck="name",
     )
-    retired = 0
-    for name in names:
-        try:
-            frappe.delete_doc(
-                "Client Script", name, force=1, ignore_permissions=1, ignore_missing=True
-            )
-            retired += 1
-        except Exception:
-            # satu doc macet (mis. hook pihak ketiga) tak boleh menjatuhkan migrate
-            frappe.log_error(
-                title="warehouse_app.upgrade",
-                message=f"Gagal retire Client Script {name!r}.",
-            )
+    for name in w25_names:
+        frappe.delete_doc(
+            "Client Script", name, force=1, ignore_permissions=1, ignore_missing=True
+        )
+        retired += 1
+
     if retired:
         frappe.clear_cache(doctype="Stock Reconciliation")
         frappe.db.commit()
     return f"retired {retired}"
+
+
+def ensure_pl_fulfillment_fields():
+    """F2: optional lineage fields on native Pick List (never required)."""
+    results = [
+        _ensure_custom_field(PL_RUN_FIELD_SPEC),
+        _ensure_custom_field(PL_GROUP_FIELD_SPEC),
+    ]
+    frappe.clear_cache(doctype="Pick List")
+    if "created" in results or "updated" in results:
+        frappe.db.commit()
+    if "created" in results:
+        return "created"
+    if "updated" in results:
+        return "updated"
+    return "unchanged"
+
+
+def ensure_fulfillment_lineage_fields():
+    """F3/F4: reverse lineage from Delivery Note / Packing Slip to the Run, and package count fields."""
+    results = [
+        _ensure_custom_field(DN_RUN_FIELD_SPEC),
+        _ensure_custom_field(DN_DRY_PACKAGES_SPEC),
+        _ensure_custom_field(DN_FROZEN_PACKAGES_SPEC),
+        _ensure_custom_field(DN_TOTAL_PACKAGES_SPEC),
+        _ensure_custom_field(PS_RUN_FIELD_SPEC),
+    ]
+    for dt in ("Delivery Note", "Packing Slip"):
+        frappe.clear_cache(doctype=dt)
+    if "created" in results or "updated" in results:
+        frappe.db.commit()
+    if "created" in results:
+        return "created"
+    if "updated" in results:
+        return "updated"
+    return "unchanged"
+
+
+def ensure_delivery_note_letterhead_koli():
+    """Ensure Company Letterhead - Grey includes the Dry / Frozen Koli box for Delivery Note
+    and prominent DRY / FROZEN badge for Pick List."""
+    if not frappe.db.exists("Letter Head", "Company Letterhead - Grey"):
+        return "skipped"
+
+    doc = frappe.get_doc("Letter Head", "Company Letterhead - Grey")
+    canonical_content = """<style>
+    /* Header Global Ropi — dipakai sebagai Letter Head default site (docs/11).
+       Prefix jh- agar tidak bentrok dengan CSS body format. */
+    .jh-header {
+        font-family: Arial, Helvetica, sans-serif;
+        color: #1a1a1a;
+        background: #ffffff;
+        padding: 0 0 12px 0;
+        margin-bottom: 12px;
+        line-height: 1.4;
+    }
+    .jh-header table {
+        width: 100%;
+        border-collapse: collapse;
+    }
+    .jh-header td {
+        vertical-align: top;
+        padding: 0;
+    }
+    .jh-header td.jh-logo-cell {
+        width: 250px;
+    }
+    .jh-header td.jh-info-cell {
+        text-align: right;
+    }
+
+    /* Kiri: logo + info perusahaan (sisi atas logo = sisi atas judul) */
+    .jh-logo-box {
+        width: 120px;
+        height: auto;
+        border: none;
+        text-align: left;
+        margin: 0 0 14px 0;
+        padding: 0;
+        line-height: 0;
+    }
+    .jh-logo-box img {
+        display: block;
+        max-width: 100%;
+        max-height: 80px;
+        object-fit: contain;
+    }
+    .jh-company {
+        text-align: left;
+        line-height: 1.6;
+    }
+    .jh-company .jh-company-name {
+        font-weight: bold;
+        font-size: 15px;
+        margin-bottom: 4px;
+    }
+    .jh-company div {
+        font-size: 11.5px;
+        color: #333;
+    }
+
+    /* Khusus Pick List: badge penanda DRY / FROZEN di atas judul */
+    .jh-group-badge-wrap {
+        text-align: right;
+        margin-bottom: 4px;
+    }
+    .jh-group-badge {
+        display: inline-block;
+        font-size: 13.5px;
+        font-weight: 800;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        padding: 3.5px 14px;
+        border-radius: 4px;
+        border: 1.5px solid #111111;
+        background: #f8fafc;
+        color: #111111;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+    }
+    .jh-group-badge.badge-frozen {
+        background: #0284c7;
+        color: #ffffff;
+        border-color: #0369a1;
+    }
+    .jh-group-badge.badge-dry {
+        background: #334155;
+        color: #ffffff;
+        border-color: #1e293b;
+    }
+
+    /* Kanan: judul + meta */
+    .jh-title {
+        font-size: 24px;
+        font-weight: bold;
+        text-align: right;
+        margin: 0 0 14px 0;
+        padding: 0;
+        line-height: 1;
+    }
+    .jh-meta {
+        text-align: right;
+    }
+    .jh-meta .jh-row {
+        margin-bottom: 7px;
+        white-space: nowrap;
+    }
+    .jh-meta .jh-label {
+        display: inline-block;
+        width: 90px;
+        color: #666;
+        font-size: 11.5px;
+        text-align: right;
+        margin-right: 10px;
+        vertical-align: middle;
+        border: none;
+        background: none;
+        padding: 0;
+        border-radius: 0;
+    }
+    .jh-meta .jh-val {
+        display: inline-block;
+        font-weight: 600;
+        font-size: 11.5px;
+        text-align: left;
+        min-width: 130px;
+        vertical-align: middle;
+        border: none;
+        background: none;
+        padding: 0;
+        border-radius: 0;
+    }
+
+    /* Khusus Delivery Note: isian jumlah koli, Frozen di kiri dan Dry di kanan dalam satu kotak */
+    .jh-koli {
+        display: block;
+        width: 240px;
+        margin: 12px 16px 0 auto;
+        padding: 9px 12px;
+        border: 1.5px solid #1a1a1a;
+    }
+    .jh-koli table {
+        width: 100%;
+        border-collapse: collapse;
+    }
+    .jh-koli td {
+        width: 50%;
+        font-size: 13.5px;
+        font-weight: 600;
+        white-space: nowrap;
+        vertical-align: bottom;
+    }
+    .jh-koli td.jh-koli-left {
+        text-align: left;
+    }
+    .jh-koli td.jh-koli-right {
+        text-align: right;
+    }
+    .jh-koli .jh-line {
+        display: inline-block;
+        width: 36px;
+        border-bottom: 1px solid #1a1a1a;
+        margin: 0 0 0 6px;
+    }
+</style>
+
+{# Header global: logo + info company + judul + meta kondisional per DocType.
+   Context render = {"doc": doc.as_dict()} — pakai doc.get(...), jangan
+   doc.items (bentrok dengan method dict). #}
+{% set _company = doc.get("company") %}
+{% set _cd = frappe.db.get_value("Company", _company, ["company_logo", "phone_no", "email", "website"], as_dict=True) if _company else None %}
+{% set _items = doc.get("items") or [] %}
+{% set _doctype = doc.get("doctype") %}
+{% set _status = "Draft" if doc.get("docstatus") == 0 else doc.get("status") %}
+
+{% if _doctype == "Purchase Order" %}
+    {% set _title = "Purchase Order" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("PO No.", doc.get("name")),
+        ("PO Date", frappe.utils.formatdate(doc.get("transaction_date"))),
+        ("Required By", frappe.utils.formatdate(doc.get("schedule_date"))),
+        ("Supplier Quotation", doc.get("supplier_quotation")),
+        ("Payment Terms", doc.get("payment_terms_template")),
+    ] %}
+{% elif _doctype == "Purchase Receipt" %}
+    {% set _po_refs = _items | map(attribute='purchase_order') | select | unique | list %}
+    {% set _title = "Purchase Receipt" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("PR No.", doc.get("name")),
+        ("Posting Date", frappe.utils.formatdate(doc.get("posting_date"))),
+        ("Delivery Note", doc.get("supplier_delivery_note")),
+        ("Against PO", (_po_refs | join(", ")) if _po_refs else "-"),
+        ("Payment Terms", doc.get("payment_terms_template")),
+    ] %}
+{% elif _doctype == "Purchase Invoice" %}
+    {% set _po_refs = _items | map(attribute='purchase_order') | select | unique | list %}
+    {% set _pr_refs = _items | map(attribute='purchase_receipt') | select | unique | list %}
+    {% set _title = "Purchase Invoice" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("Invoice No.", doc.get("name")),
+        ("Posting Date", frappe.utils.formatdate(doc.get("posting_date"))),
+        ("Due Date", frappe.utils.formatdate(doc.get("due_date"))),
+        ("Supplier Inv. No.", doc.get("bill_no")),
+        ("Against PO", (_po_refs | join(", ")) if _po_refs else "-"),
+        ("Against PR", (_pr_refs | join(", ")) if _pr_refs else "-"),
+        ("Payment Terms", doc.get("payment_terms_template")),
+    ] %}
+{% elif _doctype == "Sales Order" %}
+    {% set _title = "Sales Order" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("SO No.", doc.get("name")),
+        ("SO Date", frappe.utils.formatdate(doc.get("transaction_date"))),
+        ("Delivery Date", frappe.utils.formatdate(doc.get("delivery_date"))),
+        ("Customer PO No.", doc.get("po_no")),
+        ("Payment Terms", doc.get("payment_terms_template")),
+    ] %}
+{% elif _doctype == "Delivery Note" %}
+    {% set _so_refs = _items | map(attribute='against_sales_order') | select | unique | list %}
+    {% set _title = "Delivery Note" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("DN No.", doc.get("name")),
+        ("Posting Date", frappe.utils.formatdate(doc.get("posting_date"))),
+        ("Customer PO No.", doc.get("po_no")),
+        ("Against SO", (_so_refs | join(", ")) if _so_refs else "-"),
+        ("Payment Terms", doc.get("payment_terms_template")),
+    ] %}
+{% elif _doctype == "Pick List" %}
+    {% set _so_refs = [] %}
+    {% for _loc in (doc.get("locations") or []) %}
+        {% if _loc.sales_order and _loc.sales_order not in _so_refs %}
+            {% set _ = _so_refs.append(_loc.sales_order) %}
+        {% endif %}
+    {% endfor %}
+    {% set _group_name = (doc.get("custom_fulfillment_group") or "").upper() %}
+    {% if not _group_name and doc.get("custom_fulfillment_run") %}
+        {% set _run_doc = frappe.db.get_value("Warehouse Fulfillment Run", doc.get("custom_fulfillment_run"), ["dry_pick_list", "frozen_pick_list"], as_dict=True) %}
+        {% if _run_doc %}
+            {% if _run_doc.dry_pick_list == doc.get("name") %}
+                {% set _group_name = "DRY" %}
+            {% elif _run_doc.frozen_pick_list == doc.get("name") %}
+                {% set _group_name = "FROZEN" %}
+            {% endif %}
+        {% endif %}
+    {% endif %}
+    {% set _title = "PICKING LIST" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("Pick List No.", doc.get("name")),
+        ("Date", frappe.utils.formatdate(doc.get("creation"))),
+        ("Purpose", doc.get("purpose") or "Delivery"),
+        ("Against SO", (_so_refs | join(", ")) if _so_refs else "-"),
+    ] %}
+{% elif _doctype == "Material Request" %}
+    {% set _title = "Material Request" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("MR No.", doc.get("name")),
+        ("Transaction Date", frappe.utils.formatdate(doc.get("transaction_date"))),
+        ("Required By", frappe.utils.formatdate(doc.get("schedule_date"))),
+        ("Purpose", doc.get("material_request_type")),
+    ] %}
+{% elif _doctype == "Stock Entry" %}
+    {% set _status = "Draft" if doc.get("docstatus") == 0 else ("Submitted" if doc.get("docstatus") == 1 else "Cancelled") %}
+    {% set _title = "Stock Entry" %}
+    {% set _rows = [
+        ("Status", _status),
+        ("STE No.", doc.get("name")),
+        ("Posting Date", frappe.utils.formatdate(doc.get("posting_date"))),
+        ("Purpose", doc.get("purpose")),
+    ] %}
+{% else %}
+    {% set _title = _doctype or "" %}
+    {% set _rows = [
+        ("No.", doc.get("name")),
+        ("Date", frappe.utils.formatdate(doc.get("posting_date") or doc.get("creation"))),
+    ] %}
+{% endif %}
+
+<div class="jh-header">
+    <table>
+        <tr>
+            <td class="jh-logo-cell">
+                {% if _cd and _cd.company_logo %}
+                <div class="jh-logo-box"><img src="{{ _cd.company_logo }}" alt="Company Logo"></div>
+                {% endif %}
+                {% if _company %}
+                <div class="jh-company">
+                    <div class="jh-company-name">{{ _company }}</div>
+                    {% if _cd and _cd.phone_no %}<div>Phone: {{ _cd.phone_no }}</div>{% endif %}
+                    {% if _cd and _cd.email %}<div>Email: {{ _cd.email }}</div>{% endif %}
+                    {% if _cd and _cd.website %}<div>WEB: {{ _cd.website }}</div>{% endif %}
+                </div>
+                {% endif %}
+            </td>
+            <td class="jh-info-cell">
+                {% if _doctype == "Pick List" and _group_name %}
+                <div class="jh-group-badge-wrap">
+                    <span class="jh-group-badge {% if 'FROZEN' in _group_name %}badge-frozen{% else %}badge-dry{% endif %}">
+                        {{ _group_name }}
+                    </span>
+                </div>
+                {% endif %}
+                <div class="jh-title">{{ _title }}</div>
+                <div class="jh-meta">
+                    {% for _label, _value in _rows %}{% if _value %}
+                    <div class="jh-row"><span class="jh-label">{{ _label }}</span><span class="jh-val">{{ _value }}</span></div>
+                    {% endif %}{% endfor %}
+                </div>
+                {% if _doctype == "Delivery Note" %}
+                <div class="jh-koli">
+                    <table>
+                        <tr>
+                            <td class="jh-koli-left">Dry :<span class="jh-line"></span></td>
+                            <td class="jh-koli-right">Frozen :<span class="jh-line"></span></td>
+                        </tr>
+                    </table>
+                </div>
+                {% endif %}
+            </td>
+        </tr>
+    </table>
+</div>"""
+
+    if (doc.content or "").strip() != canonical_content.strip():
+        doc.content = canonical_content
+        doc.save(ignore_permissions=True)
+        frappe.db.commit()
+        return "updated"
+
+    return "unchanged"
+
+
+def ensure_format_print_pick_list():
+    """Ensure standard Pick List print format matches the clean corporate layout
+    with logo, phone, customer details, clean table with PICKER, PACKER, CHECKER,
+    summary for Time & Total Koli, and 3-column signature block."""
+    template_html = """<div class="pl-print-format">
+<style>
+    @page {
+        size: A4 portrait;
+        margin: 10mm;
+    }
+
+    .pl-print-format {
+        font-family: Arial, Helvetica, sans-serif;
+        color: #1a1a1a;
+        font-size: 12px;
+        background: #ffffff;
+        padding: 0;
+        line-height: 1.4;
+    }
+    .pl-print-format table {
+        width: 100%;
+        border-collapse: collapse;
+    }
+
+    /* HEADER + TITLE + META */
+    .pl-header {
+        padding-bottom: 12px;
+        margin-bottom: 12px;
+    }
+    .pl-header table {
+        width: 100%;
+    }
+    .pl-header td {
+        vertical-align: top;
+    }
+    .pl-header td.logo-cell {
+        width: 200px;
+    }
+    .pl-header td.info-cell {
+        text-align: right;
+    }
+    .pl-logo-box {
+        width: 90px;
+        height: 70px;
+        border: none;
+        text-align: center;
+        font-size: 10px;
+        color: #999;
+        line-height: 70px;
+        margin-bottom: 10px;
+    }
+    .pl-logo-box img {
+        max-width: 85px !important;
+        max-height: 65px !important;
+        width: auto !important;
+        height: auto !important;
+        object-fit: contain !important;
+        vertical-align: middle;
+        display: block !important;
+    }
+    .company-info {
+        text-align: left;
+        line-height: 1.5;
+    }
+    .company-info .company-name {
+        font-weight: bold;
+        font-size: 15px;
+        margin-bottom: 2px;
+    }
+    .company-info div {
+        font-size: 11.5px;
+        color: #333;
+    }
+    .pl-group-badge-wrap {
+        text-align: right;
+        margin-bottom: 4px;
+    }
+    .pl-group-badge {
+        display: inline-block;
+        font-size: 13.5px;
+        font-weight: 800;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        padding: 3.5px 14px;
+        border-radius: 4px;
+        border: 1.5px solid #111111;
+        background: #f8fafc;
+        color: #111111;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+    }
+    .pl-group-badge.badge-frozen {
+        background: #0284c7;
+        color: #ffffff;
+        border-color: #0369a1;
+    }
+    .pl-group-badge.badge-dry {
+        background: #334155;
+        color: #ffffff;
+        border-color: #1e293b;
+    }
+    .pl-page-subhead {
+        border-bottom: 1.5px solid #1a1a1a;
+        margin-bottom: 12px;
+        padding-bottom: 4px;
+    }
+    .pl-page-subhead table {
+        width: 100%;
+        border-collapse: collapse;
+    }
+    .pl-group-badge-sub {
+        display: inline-block;
+        font-size: 11px;
+        font-weight: 800;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        padding: 1.5px 8px;
+        border-radius: 3px;
+        border: 1px solid #111111;
+        margin-left: 6px;
+        vertical-align: middle;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+    }
+    .pl-group-badge-sub.badge-frozen {
+        background: #0284c7;
+        color: #ffffff;
+        border-color: #0369a1;
+    }
+    .pl-group-badge-sub.badge-dry {
+        background: #334155;
+        color: #ffffff;
+        border-color: #1e293b;
+    }
+    .pl-title {
+        font-size: 24px;
+        font-weight: bold;
+        text-align: right;
+        margin-top: 0;
+        margin-bottom: 10px;
+        line-height: 1.2;
+    }
+    .pl-meta {
+        text-align: right;
+    }
+    .pl-meta .meta-row {
+        margin-bottom: 4px;
+        white-space: nowrap;
+    }
+    .pl-meta .pl-label {
+        display: inline-block;
+        width: 100px;
+        color: #666;
+        font-size: 11.5px;
+        text-align: right;
+        margin-right: 10px;
+        vertical-align: middle;
+    }
+    .pl-meta .pl-val {
+        display: inline-block;
+        font-weight: 600;
+        font-size: 11.5px;
+        text-align: left;
+        min-width: 140px;
+        vertical-align: middle;
+    }
+
+    /* CUSTOMER & REF INFO SECTION */
+    .pl-parties {
+        border-top: 1px solid #1a1a1a;
+        padding: 10px 0;
+        margin-bottom: 12px;
+    }
+    .pl-parties table td {
+        width: 50%;
+        vertical-align: top;
+        padding-right: 24px;
+    }
+    .pl-parties .section-title {
+        font-weight: bold;
+        font-size: 11px;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        color: #555;
+        margin-bottom: 4px;
+    }
+    .pl-parties .party-name {
+        font-weight: bold;
+        font-size: 13px;
+        margin-bottom: 2px;
+    }
+    .pl-parties .party-line {
+        font-size: 12px;
+        color: #333;
+    }
+
+    /* ITEMS TABLE */
+    .pl-items table {
+        border-top: 1px solid #1a1a1a;
+        border-bottom: 1px solid #1a1a1a;
+        table-layout: fixed;
+    }
+    .pl-items th {
+        text-align: left;
+        padding: 6px 5px;
+        border-bottom: 1px solid #1a1a1a;
+        font-size: 10.5px;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+        color: #444;
+    }
+    .pl-items td {
+        padding: 7px 5px;
+        vertical-align: middle;
+        font-size: 12px;
+        border-bottom: 1px solid #eee;
+    }
+    .pl-items tr:last-child td {
+        border-bottom: none;
+    }
+    .pl-items th.text-right, .pl-items td.text-right {
+        text-align: right;
+        white-space: nowrap;
+    }
+    .pl-items th.text-center, .pl-items td.text-center {
+        text-align: center;
+    }
+    .item-code {
+        font-weight: normal;
+    }
+    .item-desc {
+        color: #666;
+        font-weight: 400;
+    }
+    .batch-box {
+        display: inline-block;
+        border: 1px solid #ccc;
+        padding: 1px 4px;
+        font-size: 10px;
+        margin-top: 3px;
+        color: #555;
+    }
+
+    /* FOOTER (Time / Total Koli) */
+    .pl-summary-wrap {
+        margin-top: 10px;
+    }
+    .pl-summary-left {
+        font-size: 11.5px;
+        color: #555;
+        padding-top: 4px;
+        font-weight: bold;
+    }
+
+    /* SIGNATURES */
+    .pl-signatures {
+        margin-top: 45px;
+    }
+    .pl-signatures table td {
+        width: 33.33%;
+        text-align: center;
+        padding: 0 10px;
+        vertical-align: top;
+    }
+    .pl-signatures .sig-role {
+        font-size: 12px;
+        color: #555;
+        margin-bottom: 70px;
+    }
+    .pl-signatures .sig-name {
+        font-size: 11.5px;
+        color: #444;
+    }
+
+    .pl-page {
+        page-break-after: always;
+        break-after: page;
+    }
+    .pl-page:last-child {
+        page-break-after: auto;
+        break-after: auto;
+    }
+    .manual-line {
+        display: inline-block;
+        min-width: 170px;
+        border-bottom: 1px dotted #777;
+        height: 13px;
+        vertical-align: top;
+    }
+    .manual-line.short {
+        min-width: 90px;
+    }
+    .packing-footer-table td {
+        vertical-align: top;
+    }
+
+    @media print {
+        .pl-page {
+            page-break-after: always;
+            break-after: page;
+        }
+        .pl-page:last-child {
+            page-break-after: auto;
+            break-after: auto;
+        }
+    }
+</style>
+
+{# Read company logo and contact safely #}
+{% set company_doc = frappe.get_doc("Company", doc.company) if doc.company else None %}
+{% set location_rows = doc.locations or [] %}
+{% set group_name = (doc.custom_fulfillment_group or '').upper() %}
+{% if not group_name and doc.custom_fulfillment_run %}
+    {% set run_doc = frappe.get_doc("Warehouse Fulfillment Run", doc.custom_fulfillment_run) if frappe.db.exists("Warehouse Fulfillment Run", doc.custom_fulfillment_run) else None %}
+    {% if run_doc %}
+        {% if run_doc.dry_pick_list == doc.name %}
+            {% set group_name = "DRY" %}
+        {% elif run_doc.frozen_pick_list == doc.name %}
+            {% set group_name = "FROZEN" %}
+        {% endif %}
+    {% endif %}
+{% endif %}
+
+{# Referensi Sales Order hanya dibaca dari child table bila memang tersedia. #}
+{% set sales_order_refs = [] %}
+{% for row in location_rows %}
+    {% if row.sales_order and row.sales_order not in sales_order_refs %}
+        {% set _ = sales_order_refs.append(row.sales_order) %}
+    {% endif %}
+{% endfor %}
+
+{% if sales_order_refs %}
+    {% set reference_label = "Sales Order" %}
+    {% set reference_value = sales_order_refs | join(", ") %}
+{% elif doc.work_order %}
+    {% set reference_label = "Work Order" %}
+    {% set reference_value = doc.work_order %}
+{% elif doc.material_request %}
+    {% set reference_label = "Material Request" %}
+    {% set reference_value = doc.material_request %}
+{% else %}
+    {% set reference_label = "Reference" %}
+    {% set reference_value = "-" %}
+{% endif %}
+
+{% set displayed_customer = doc.customer_name or doc.customer or "Internal / N/A" %}
+{% set displayed_status = "Draft" if doc.docstatus == 0 else (doc.status or "-") %}
+{% set rows_per_page = 24 %}
+{% set item_count = location_rows | length %}
+{% set total_pages = (((item_count - 1) // rows_per_page) + 1) if item_count > 0 else 1 %}
+{% set page_starts = range(0, item_count, rows_per_page) if item_count > 0 else [0] %}
+
+{% for start_index in page_starts %}
+{% set page_rows = location_rows[start_index:start_index + rows_per_page] %}
+
+<div class="pl-page">
+    {% if loop.first %}
+    <div class="pl-header">
+        <table>
+            <tr>
+                <td class="logo-cell">
+                    {% if company_doc and company_doc.company_logo and company_doc.company_logo.strip() %}
+                    <div class="pl-logo-box">
+                        <img src="{{ company_doc.company_logo }}">
+                    </div>
+                    {% endif %}
+                    <div class="company-info">
+                        <div class="company-name">{{ doc.company or (company_doc.name if company_doc else "PT. JUARA ROTI INDONESIA") }}</div>
+                        {% if company_doc and company_doc.phone_no %}
+                            <div>Phone: {{ company_doc.phone_no }}</div>
+                        {% else %}
+                            <div>Phone: 08114232789</div>
+                        {% endif %}
+                        {% if company_doc and company_doc.email %}
+                            <div>Email: {{ company_doc.email }}</div>
+                        {% endif %}
+                        {% if company_doc and company_doc.website %}
+                            <div>WEB: {{ company_doc.website }}</div>
+                        {% endif %}
+                    </div>
+                </td>
+
+                <td class="info-cell">
+                    {% if group_name %}
+                    <div class="pl-group-badge-wrap">
+                        <span class="pl-group-badge {% if 'FROZEN' in group_name %}badge-frozen{% else %}badge-dry{% endif %}">
+                            {{ group_name }}
+                        </span>
+                    </div>
+                    {% endif %}
+                    <div class="pl-title">PICKING LIST</div>
+
+                    <div class="pl-meta">
+                        <div class="meta-row">
+                            <span class="pl-label">Status</span>
+                            <span class="pl-val">{{ displayed_status }}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="pl-label">Pick List No.</span>
+                            <span class="pl-val">{{ doc.name }}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="pl-label">Date</span>
+                            <span class="pl-val">{{ frappe.utils.formatdate(doc.creation) }}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="pl-label">Purpose</span>
+                            <span class="pl-val">{{ doc.purpose or "-" }}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="pl-label">Page</span>
+                            <span class="pl-val">{{ loop.index }} / {{ total_pages }}</span>
+                        </div>
+                    </div>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <div class="pl-parties">
+        <table>
+            <tr>
+                <td>
+                    <div class="section-title">Customer Details</div>
+                    <div class="party-name">{{ displayed_customer }}</div>
+                    {% if doc.customer and doc.customer_name and doc.customer != doc.customer_name %}
+                        <div class="party-line">{{ doc.customer }}</div>
+                    {% endif %}
+                </td>
+
+                <td>
+                    <div class="section-title">{{ reference_label }}</div>
+                    <div class="party-line">{{ reference_value }}</div>
+                    {% if doc.parent_warehouse %}
+                        <div class="section-title" style="margin-top:8px;">Warehouse</div>
+                        <div class="party-line">{{ doc.parent_warehouse }}</div>
+                    {% endif %}
+                </td>
+            </tr>
+        </table>
+    </div>
+    {% else %}
+    <div class="pl-page-subhead">
+        <table>
+            <tr>
+                <td style="font-size: 12px; font-weight: bold; text-align: left; padding: 4px 0;">
+                    PICKING LIST — {{ doc.name }}
+                    {% if group_name %}
+                        <span class="pl-group-badge-sub {% if 'FROZEN' in group_name %}badge-frozen{% else %}badge-dry{% endif %}">
+                            {{ group_name }}
+                        </span>
+                    {% endif %}
+                </td>
+                <td style="font-size: 11.5px; text-align: right; color: #555; padding: 4px 0;">
+                    Page {{ loop.index }} / {{ total_pages }}
+                </td>
+            </tr>
+        </table>
+    </div>
+    {% endif %}
+
+    <div class="pl-items">
+        <table>
+            <thead>
+                <tr>
+                    <th class="text-center" style="width:6%;">No</th>
+                    <th class="text-center" style="width:34%;">Item</th>
+                    <th class="text-right" style="width:10%;">Qty</th>
+                    <th class="text-center" style="width:10%;">Satuan</th>
+                    <th class="text-center" style="width:13%;">Picker</th>
+                    <th class="text-center" style="width:13%;">Packer</th>
+                    <th class="text-center" style="width:14%;">Checker</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for row in page_rows %}
+                {% if row.uom and row.qty %}
+                    {% set displayed_qty = row.qty %}
+                    {% set displayed_uom = row.uom %}
+                {% else %}
+                    {% set displayed_qty = row.stock_qty %}
+                    {% set displayed_uom = row.stock_uom or "-" %}
+                {% endif %}
+                <tr>
+                    <td class="text-center" style="vertical-align:top;">
+                        {{ start_index + loop.index }}
+                    </td>
+                    <td style="vertical-align:top;">
+                        <span class="item-code">{{ row.item_name or row.item_code }}</span>
+                        {% if row.batch_no %}
+                            <br><span class="batch-box">Batch: {{ row.batch_no }}</span>
+                        {% endif %}
+                    </td>
+                    <td class="text-right" style="vertical-align:top;">
+                        {{ displayed_qty | int if displayed_qty == displayed_qty | int else displayed_qty }}
+                    </td>
+                    <td class="text-center" style="vertical-align:top;">
+                        {{ displayed_uom }}
+                    </td>
+                    <td class="text-center"></td>
+                    <td class="text-center"></td>
+                    <td class="text-center"></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+
+    {% if loop.last %}
+    <div class="pl-summary-wrap">
+        <table class="packing-footer-table">
+            <tr>
+                <td style="width:50%;"></td>
+                <td style="width:25%; text-align:right; padding-right:12px;">
+                    <div class="pl-summary-left">Time:</div>
+                </td>
+                <td style="width:25%;">
+                    <span class="manual-line short"></span>
+                </td>
+            </tr>
+            <tr>
+                <td></td>
+                <td style="text-align:right; padding-right:12px;">
+                    <div class="pl-summary-left">Total Koli:</div>
+                </td>
+                <td>
+                    <span class="manual-line short"></span>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <div class="pl-signatures">
+        <table>
+            <tr>
+                <td>
+                    <div class="sig-role">Picker Name</div>
+                    <div class="sig-name">( ................................ )</div>
+                </td>
+                <td>
+                    <div class="sig-role">Packer Name</div>
+                    <div class="sig-name">( ................................ )</div>
+                </td>
+                <td>
+                    <div class="sig-role" style="margin-bottom:4px;">Checker Name</div>
+                    <div class="sig-name" style="margin-bottom:50px;">...... / ...... / ............</div>
+                    <div class="sig-name">( ................................ )</div>
+                </td>
+            </tr>
+        </table>
+    </div>
+    {% endif %}
+</div>
+{% endfor %}
+</div>"""
+
+    name = "Format Print Pick List"
+    if not frappe.db.exists("Print Format", name):
+        doc = frappe.get_doc({
+            "doctype": "Print Format",
+            "name": name,
+            "doc_type": "Pick List",
+            "module": "Stock",
+            "standard": "No",
+            "custom_format": 1,
+            "print_format_type": "Jinja",
+            "html": template_html,
+        })
+        doc.insert(ignore_permissions=True)
+        frappe.db.commit()
+        return "created"
+
+    doc = frappe.get_doc("Print Format", name)
+    doc.html = template_html
+    doc.custom_format = 1
+    doc.print_format_type = "Jinja"
+    doc.save(ignore_permissions=True)
+    frappe.db.commit()
+    return "updated"
+
+
+def ensure_format_print_packing_slip():
+    """Ensure standard Packing Slip print format matches the clean corporate layout in Image 3
+    with logo, phone, customer details, clean table with PICKER, PACKER, CHECKER,
+    summary for Time & Total Koli, and 3-column signature block."""
+    template_html = """<div class="ps-print-format">
+<style>
+    @page {
+        size: A4 portrait;
+        margin: 10mm;
+    }
+
+    .ps-print-format {
+        font-family: Arial, "Helvetica Neue", Helvetica, sans-serif;
+        color: #111111;
+        font-size: 13px;
+        background: #ffffff;
+        padding: 0;
+        line-height: 1.4;
+    }
+    .ps-print-format table {
+        width: 100%;
+        border-collapse: collapse;
+    }
+
+    /* HEADER */
+    .ps-header {
+        margin-bottom: 12px;
+    }
+    .ps-header td {
+        vertical-align: top;
+    }
+    .ps-header td.logo-cell {
+        width: 50%;
+        text-align: left;
+    }
+    .ps-header td.info-cell {
+        width: 50%;
+        text-align: right;
+    }
+    .ps-logo-wrap {
+        display: inline-block;
+        max-width: 105px;
+        margin-bottom: 6px;
+    }
+    .ps-print-format .ps-logo-img,
+    .ps-logo-img {
+        max-height: 50px !important;
+        max-width: 105px !important;
+        width: auto !important;
+        height: auto !important;
+        object-fit: contain !important;
+        display: block !important;
+    }
+    .company-name {
+        font-weight: bold;
+        font-size: 15px;
+        margin-bottom: 4px;
+        color: #1a1a1a;
+    }
+    .company-phone {
+        font-size: 11.5px;
+        color: #333333;
+        line-height: 1.5;
+    }
+    .ps-title {
+        font-size: 22px;
+        font-weight: bold;
+        text-align: right;
+        margin: 0 0 10px 0;
+        line-height: 1.1;
+        color: #1a1a1a;
+    }
+    .ps-meta {
+        text-align: right;
+        font-size: 11.5px;
+    }
+    .ps-meta .meta-row {
+        margin-bottom: 6px;
+        white-space: nowrap;
+    }
+    .ps-meta .ps-label {
+        display: inline-block;
+        width: 110px;
+        color: #666666;
+        font-size: 11.5px;
+        text-align: right;
+        margin-right: 10px;
+        vertical-align: middle;
+    }
+    .ps-meta .ps-val {
+        display: inline-block;
+        font-weight: 600;
+        font-size: 11.5px;
+        text-align: left;
+        min-width: 130px;
+        color: #1a1a1a;
+        vertical-align: middle;
+    }
+
+    .ps-divider {
+        border-top: 1.8px solid #111111;
+        margin: 12px 0 16px 0;
+    }
+
+    /* CUSTOMER & DETAILS */
+    .ps-parties {
+        margin-bottom: 14px;
+    }
+    .ps-parties td {
+        width: 50%;
+        vertical-align: top;
+        padding-right: 20px;
+    }
+    .ps-section-title {
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+        color: #4b5563;
+        margin-bottom: 3px;
+        letter-spacing: 0.04em;
+    }
+    .ps-party-name {
+        font-weight: 700;
+        font-size: 14px;
+        color: #111111;
+        margin-bottom: 2px;
+    }
+    .ps-party-sub {
+        font-size: 12px;
+        color: #4b5563;
+    }
+    .ps-order-val {
+        font-size: 13px;
+        font-weight: 700;
+        color: #111111;
+        margin-bottom: 8px;
+    }
+
+    /* TABLE */
+    .ps-items-table {
+        width: 100%;
+        border-collapse: collapse;
+        border-top: 1.8px solid #111111;
+        border-bottom: 1.8px solid #111111;
+        margin-top: 14px;
+    }
+    .ps-items-table th {
+        font-size: 11.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #111111;
+        padding: 8px 6px;
+        border-bottom: 1px solid #111111;
+    }
+    .ps-items-table td {
+        padding: 9px 6px;
+        font-size: 12.5px;
+        border-bottom: 1px solid #e5e7eb;
+        vertical-align: middle;
+    }
+    .ps-items-table tr:last-child td {
+        border-bottom: none;
+    }
+    .text-center { text-align: center; }
+    .text-right { text-align: right; }
+    .text-left { text-align: left; }
+
+    /* SUMMARY */
+    .ps-summary-wrap {
+        margin-top: 16px;
+        margin-bottom: 30px;
+        display: table;
+        width: 100%;
+    }
+    .ps-summary-spacer {
+        display: table-cell;
+        width: 60%;
+    }
+    .ps-summary-box {
+        display: table-cell;
+        width: 40%;
+        text-align: right;
+    }
+    .ps-summary-row {
+        margin-bottom: 8px;
+        font-size: 13px;
+        font-weight: 700;
+        color: #111111;
+    }
+    .ps-dotted-line {
+        display: inline-block;
+        width: 150px;
+        border-bottom: 1px dotted #888888;
+        vertical-align: bottom;
+        height: 14px;
+        margin-left: 6px;
+    }
+
+    /* SIGNATURES */
+    .ps-signatures {
+        margin-top: 40px;
+        width: 100%;
+    }
+    .ps-signatures td {
+        width: 33.33%;
+        text-align: center;
+        vertical-align: top;
+        padding: 0 10px;
+    }
+    .sig-role {
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #111111;
+        margin-bottom: 48px;
+    }
+    .sig-name {
+        font-size: 12px;
+        color: #222222;
+    }
+    .sig-date {
+        font-size: 11px;
+        color: #666666;
+        margin-bottom: 24px;
+    }
+
+    .ps-page {
+        page-break-after: always;
+        break-after: page;
+    }
+    .ps-page:last-child {
+        page-break-after: auto;
+        break-after: auto;
+    }
+</style>
+
+{% set dn_doc = frappe.get_doc("Delivery Note", doc.delivery_note) if doc.delivery_note else None %}
+{% set company_name = (dn_doc.company if dn_doc else "") or "PT. JUARA ROTI INDONESIA" %}
+{% set company_doc = frappe.get_doc("Company", company_name) if company_name else None %}
+{% set total_pkgs = dn_doc.custom_total_packages if dn_doc and dn_doc.custom_total_packages else (doc.to_case_no or 1) %}
+{% set displayed_customer = (dn_doc.customer_name if dn_doc else "") or (dn_doc.customer if dn_doc else "") or "Internal / Outlet" %}
+{% set displayed_status = "Draft" if doc.docstatus == 0 else "Submitted" %}
+
+{# Referensi Sales Order dari Delivery Note #}
+{% set sales_order_ref = "" %}
+{% if dn_doc and dn_doc.items %}
+    {% for it in dn_doc.items %}
+        {% if it.against_sales_order and not sales_order_ref %}
+            {% set sales_order_ref = it.against_sales_order %}
+        {% endif %}
+    {% endfor %}
+{% endif %}
+
+<div class="ps-page">
+    <div class="ps-header">
+        <table>
+            <tr>
+                <td class="logo-cell">
+                    {% if company_doc and company_doc.company_logo and company_doc.company_logo.strip() %}
+                        <div class="ps-logo-wrap">
+                            <img src="{{ company_doc.company_logo }}" class="ps-logo-img">
+                        </div>
+                    {% endif %}
+                    <div class="company-name">{{ company_name }}</div>
+                    <div class="company-phone">Phone: {{ (company_doc.phone_no if company_doc else "") or "08114232789" }}</div>
+                    {% if company_doc and company_doc.email %}<div class="company-phone">Email: {{ company_doc.email }}</div>{% endif %}
+                    {% if company_doc and company_doc.website %}<div class="company-phone">WEB: {{ company_doc.website }}</div>{% endif %}
+                </td>
+                <td class="info-cell">
+                    <div class="ps-title">PACKING LIST</div>
+                    <div class="ps-meta">
+                        <div class="meta-row">
+                            <span class="ps-label">Status</span>
+                            <span class="ps-val">{{ "Draft" if (dn_doc and dn_doc.docstatus == 0) else displayed_status }}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="ps-label">Delivery Note No.</span>
+                            <span class="ps-val">{{ doc.delivery_note }}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="ps-label">Koli / Kemasan</span>
+                            <span class="ps-val">Koli {{ doc.from_case_no }}{% if total_pkgs %} / {{ total_pkgs }}{% endif %}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="ps-label">Date</span>
+                            <span class="ps-val">{{ frappe.utils.formatdate(dn_doc.posting_date if (dn_doc and dn_doc.posting_date) else doc.creation) }}</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="ps-label">Purpose</span>
+                            <span class="ps-val">Delivery</span>
+                        </div>
+                        <div class="meta-row">
+                            <span class="ps-label">Page</span>
+                            <span class="ps-val">1 / 1</span>
+                        </div>
+                    </div>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <div class="ps-divider"></div>
+
+    <div class="ps-parties">
+        <table>
+            <tr>
+                <td>
+                    <div class="ps-section-title">CUSTOMER DETAILS</div>
+                    <div class="ps-party-name">{{ displayed_customer }}</div>
+                    {% if dn_doc and dn_doc.customer and dn_doc.customer != displayed_customer %}
+                        <div class="ps-party-sub">{{ dn_doc.customer }}</div>
+                    {% endif %}
+                </td>
+                <td>
+                    <div class="ps-section-title">SALES ORDER</div>
+                    <div class="ps-order-val">{{ sales_order_ref or "-" }}</div>
+                    <div class="ps-section-title">WAREHOUSE</div>
+                    <div class="ps-order-val">{{ (dn_doc.set_warehouse if dn_doc else "") or "Gudang Barang Jadi - JURI" }}</div>
+                </td>
+            </tr>
+        </table>
+    </div>
+
+    <table class="ps-items-table">
+        <thead>
+            <tr>
+                <th class="text-center" style="width: 6%;">NO</th>
+                <th class="text-left" style="width: 44%;">ITEM</th>
+                <th class="text-right" style="width: 10%;">QTY</th>
+                <th class="text-center" style="width: 10%;">SATUAN</th>
+                <th class="text-center" style="width: 10%;">PICKER</th>
+                <th class="text-center" style="width: 10%;">PACKER</th>
+                <th class="text-center" style="width: 10%;">CHECKER</th>
+            </tr>
+        </thead>
+        <tbody>
+            {% for row in doc.items %}
+            <tr>
+                <td class="text-center">{{ loop.index }}</td>
+                <td class="text-left">
+                    <span style="font-weight: 600;">{{ row.item_name or row.item_code }}</span>
+                    {% if row.batch_no %}
+                        <div style="font-size: 11px; color: #555;">Batch: {{ row.batch_no }}</div>
+                    {% endif %}
+                </td>
+                <td class="text-right">{{ row.qty | int if row.qty == row.qty | int else row.qty }}</td>
+                <td class="text-center">{{ row.stock_uom or row.uom or "Pack" }}</td>
+                <td class="text-center"></td>
+                <td class="text-center"></td>
+                <td class="text-center"></td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
+
+    <div class="ps-summary-wrap">
+        <div class="ps-summary-spacer"></div>
+        <div class="ps-summary-box">
+            <div class="ps-summary-row">
+                Time: <span class="ps-dotted-line"></span>
+            </div>
+            <div class="ps-summary-row">
+                Total Koli: <span class="ps-dotted-line"></span>
+            </div>
+        </div>
+    </div>
+
+    <div class="ps-signatures">
+        <table>
+            <tr>
+                <td>
+                    <div class="sig-role">Picker Name</div>
+                    <div class="sig-name">( .................... )</div>
+                </td>
+                <td>
+                    <div class="sig-role">Packer Name</div>
+                    <div class="sig-name">( .................... )</div>
+                </td>
+                <td>
+                    <div class="sig-role" style="margin-bottom: 12px;">Checker Name</div>
+                    <div class="sig-date">....../....../..........</div>
+                    <div class="sig-name">( .................... )</div>
+                </td>
+            </tr>
+        </table>
+    </div>
+</div>
+</div>"""
+
+    name = "Format Print Packing Slip"
+    if not frappe.db.exists("Print Format", name):
+        doc = frappe.get_doc({
+            "doctype": "Print Format",
+            "name": name,
+            "doc_type": "Packing Slip",
+            "module": "Stock",
+            "standard": "No",
+            "custom_format": 1,
+            "print_format_type": "Jinja",
+            "html": template_html,
+        })
+        doc.insert(ignore_permissions=True)
+        frappe.db.commit()
+        return "created"
+
+    doc = frappe.get_doc("Print Format", name)
+    doc.html = template_html
+    doc.custom_format = 1
+    doc.print_format_type = "Jinja"
+    doc.save(ignore_permissions=True)
+    frappe.db.commit()
+    return "updated"
+
+
+def backfill_run_short_pick_snapshot():
+    """F3/F4: only PLANNING Runs with no snapshot follow their Profile value.
+    Reviewed Runs (any short_pick_status other than None) and every other
+    status stay untouched, so a later Profile change cannot rewrite history."""
+    frappe.db.sql(
+        """
+        UPDATE `tabWarehouse Fulfillment Run` run
+        LEFT JOIN `tabWarehouse Fulfillment Profile` profile ON profile.name = run.profile
+        SET run.short_pick_approval_required_snapshot =
+            IFNULL(profile.short_pick_approval_required, 1)
+        WHERE run.status = 'PLANNING'
+            AND IFNULL(run.short_pick_approval_required_snapshot, 0) = 0
+            AND IFNULL(run.short_pick_status, 'None') = 'None'
+        """
+    )
+    frappe.db.commit()
+
+
+def _ensure_custom_field(spec):
+    """Upsert Custom Field idempoten: drift spec diperbarui via save (tanpa
+    insert_after — penempatan sudah final, meniru pola production_app)."""
+    name = frappe.db.get_value(
+        "Custom Field", {"dt": spec["dt"], "fieldname": spec["fieldname"]}, "name"
+    )
+    if name:
+        doc = frappe.get_doc("Custom Field", name)
+        changed = []
+        for key, val in spec.items():
+            if key in ("dt", "fieldname", "insert_after"):
+                continue
+            if doc.get(key) != val:
+                doc.set(key, val)
+                changed.append(key)
+        if not changed:
+            return "unchanged"
+        doc.flags.ignore_permissions = 1
+        doc.save()
+        return "updated"
+    doc = frappe.get_doc(dict(spec, doctype="Custom Field"))
+    doc.flags.ignore_permissions = 1
+    doc.insert()
+    return "created"
 
 
 def ensure_client_scripts():
