@@ -2,6 +2,11 @@
 
 Head: 2026-11-18 — **Bugfixes skip-dry & restyle biru soft** (uncommitted): (1) ROOT FIX `pack_all` (packing.py): saat skip_packing_dry, item Dry di DN di-set `packed_qty = qty` (`_mark_dry_items_packed` via `_dry_item_codes`) di kedua jalur (idempotency & slip baru) — sebelumnya Dry tidak pernah terpack → fully_packed false → status tetap "Belum Dikemas" & tombol submit DN disabled. (2) PackingPanel: klasifikasi Dry/Frozen dipisah dari filter skip (`dryItemsAll`) agar item Dry tidak salah masuk kartu Frozen; tombol kembali → "Kembali ke Picking List". (3) PackingSlipPage: kode `sheetTab`/`defineExpose` nyasar di luar `<script>` (halaman tab Packing error diam-diam — kosong & cetak tak respon) → dipindah ke dalam script. (4) Restyle: SheetCard hijau → **biru soft** (#dcebf7/#9dbdd8), tombol "Cetak Packing List" & tab Frozen kuning → biru soft. Verifikasi: pack_all WFR-2026-00004 → semua packed_qty=qty, tests 145/145 OK, build OK, HTML gabungan endpoint OK. Riwayat: Skip Packing Slip Dry + stepper 3 langkah (draft DN auto-create) tetap uncommitted.
 
+## Active task (2026-11-19)
+
+- Reconcile PR #3 with `upstream/main` at `4f20ea3` on `fix/fulfillment-pr3-conflicts`.
+- Keep the PR #3 branch unchanged while resolving conflicts. Do not merge into upstream `main` until tests and the frontend build pass.
+
 
 ## Current
 
