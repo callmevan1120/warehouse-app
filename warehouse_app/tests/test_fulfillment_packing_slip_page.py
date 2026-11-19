@@ -106,6 +106,10 @@ class TestLabelsPage(unittest.TestCase):
 	def test_empty_body_fallback(self):
 		self.assertIn("Tidak ada label.", _labels_page("", "T"))
 
+	def test_po_sj_style_present(self):
+		# Label koli renders a SO / Surat Jalan line (regression for label SO+SJ).
+		self.assertIn(".po-sj", _labels_page("<div class='label'>x</div>", "T"))
+
 
 class TestSlipLinesFromPsItems(unittest.TestCase):
 	def test_one_line_per_koli(self):

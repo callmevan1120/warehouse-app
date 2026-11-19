@@ -939,6 +939,7 @@ def _slip_label_divs(name: str, category: str | None = None) -> str:
 <div class='left'><div class='ratio'><span class='n'>{seen[g['category']]}</span><span class='tot'>/{counts[g['category']]}</span></div><div class='wgrp'><div class='bw'>{category}</div><div class='kg'>{escape_html(str(weight)) if str(weight).strip() else '—'}</div></div></div>
 <div class='right'>
 <div class='cust'>{escape_html(header.get('customer_name') or '')}</div>
+<div class='po-sj'>SO: {escape_html(name)} &nbsp;|&nbsp; SJ: {escape_html(data.get('delivery_note') or '-')}</div>
 <div class='items'>{items}</div>
 <span class='badge'>{category}</span>
 </div>
@@ -964,6 +965,7 @@ body{{font-family:Arial,Helvetica,sans-serif;font-size:8px;margin:0}}
 .kg{{font-size:24px;font-weight:bold;line-height:1.05;min-height:1em}}
 .right{{flex:1;padding-left:1.8mm;padding-right:1.5mm;display:flex;flex-direction:column;justify-content:center}}
 .cust{{font-size:12.5px;font-weight:bold;line-height:1.2;text-transform:uppercase}}
+.po-sj{{font-size:8px;font-weight:bold;margin-top:0.5mm;letter-spacing:.02em}}
 .items{{font-size:9px;line-height:1.35;margin-top:0.6mm;word-break:break-word}}
 .badge{{align-self:flex-start;display:inline-block;background:#fff;border:1.5px solid #111;border-radius:2px;padding:0.3mm 2mm;font-size:9.5px;font-weight:bold;margin-top:1mm}}
 </style></head><body>
