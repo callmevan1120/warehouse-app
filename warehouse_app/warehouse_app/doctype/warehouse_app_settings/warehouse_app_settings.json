@@ -5,7 +5,8 @@
  "editable_grid": 1,
  "engine": "InnoDB",
  "field_order": [
-  "group_items"
+  "group_items",
+  "production_boms"
  ],
  "fields": [
   {
@@ -13,6 +14,12 @@
    "fieldtype": "Table",
    "label": "Group Request Items",
    "options": "Warehouse App Group Item"
+  },
+  {
+   "fieldname": "production_boms",
+   "fieldtype": "Table",
+   "label": "Production Recipes",
+   "options": "Warehouse App Production Recipe"
   }
  ],
  "index_web_pages_for_search": 1,

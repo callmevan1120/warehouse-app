@@ -1,6 +1,6 @@
 <script setup>
 import { useRoute } from 'vue-router'
-import { ClipboardList, Layers, ListChecks, Settings } from 'lucide-vue-next'
+import { ClipboardList, Layers, ListChecks, PackagePlus, Settings } from 'lucide-vue-next'
 
 // seksi Handover + Stock; Settings di dasar. counts via props (opsional).
 defineProps({
@@ -17,6 +17,10 @@ const sections = [
 	{
 		title: 'Fulfillment',
 		items: [{ to: '/fulfillment', label: 'Order Queue', icon: ListChecks }],
+	},
+	{
+		title: 'Production',
+		items: [{ to: '/work-orders', label: 'Production', icon: PackagePlus }],
 	},
 	{
 		title: 'Stock',

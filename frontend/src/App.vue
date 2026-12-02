@@ -11,6 +11,7 @@ import {
 	ClipboardList,
 	LayoutGrid,
 	ListChecks,
+	PackagePlus,
 	Settings,
 	Warehouse,
 } from 'lucide-vue-next'
@@ -108,6 +109,10 @@ watch(
 			>
 				<span class="bnav-ic"><ClipboardList :size="20" :stroke-width="1.9" /></span>
 				<span class="bnav-label">Fulfillment</span>
+			</RouterLink>
+			<RouterLink to="/work-orders" class="bnav-item" :class="{ on: route.path === '/work-orders' }">
+				<span class="bnav-ic"><PackagePlus :size="20" :stroke-width="1.9" /></span>
+				<span class="bnav-label">Production</span>
 			</RouterLink>
 			<RouterLink to="/inventory" class="bnav-item" :class="{ on: route.path === '/inventory' }">
 				<span class="bnav-ic"><Boxes :size="20" :stroke-width="1.9" /></span>

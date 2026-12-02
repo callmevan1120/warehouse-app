@@ -38,7 +38,23 @@ export async function fetchGroupItems() {
 }
 
 export function saveGroupItems(items) {
-	return call('warehouse_app.warehouse_app.gudang_settings.set_group_items', { items })
+	return call('warehouse_app.warehouse_app.gudang_settings.set_group_items', {
+		items: JSON.stringify(items),
+	})
+}
+
+export async function fetchProductionBoms() {
+	return call('warehouse_app.warehouse_app.gudang_settings.get_production_boms')
+}
+
+export function saveProductionBoms(boms) {
+	return call('warehouse_app.warehouse_app.gudang_settings.set_production_boms', {
+		boms: JSON.stringify(boms),
+	})
+}
+
+export async function searchProductionBoms(txt) {
+	return callGet('warehouse_app.warehouse_app.gudang_settings.search_production_boms', { txt })
 }
 
 // Pencarian item untuk input Add — endpoint pencarian standar Desk.

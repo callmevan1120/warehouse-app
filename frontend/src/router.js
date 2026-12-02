@@ -28,6 +28,12 @@ export default createRouter({
 			meta: { wide: true },
 		},
 		{
+			path: '/work-orders',
+			name: 'work-orders',
+			component: () => import('@/pages/ProductionPage.vue'),
+			meta: { wide: true },
+		},
+		{
 			path: '/inventory',
 			name: 'inventory',
 			component: () => import('@/pages/InventoryPage.vue'),

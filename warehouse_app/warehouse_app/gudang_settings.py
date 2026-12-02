@@ -17,6 +17,7 @@ SETTING_FIELDS = {
 }
 ROLES_SET = ("System Manager", "Stock Manager", "Stock User")
 GROUP_SETTING = "Warehouse App Settings"
+PRODUCTION_RECIPE_DOCTYPE = "Warehouse App Production Recipe"
 
 
 def _require_set_access():
@@ -139,4 +140,141 @@ def set_group_items(items=None):
 	doc.save()
 	frappe.db.commit()
 	return {"ok": True, "items": ordered}
+
+
+def _configured_production_boms():
+	if not frappe.db.table_exists(PRODUCTION_RECIPE_DOCTYPE):
+		return []
+	return frappe.get_all(
+		PRODUCTION_RECIPE_DOCTYPE,
+		filters={"parent": GROUP_SETTING, "parenttype": GROUP_SETTING},
+		order_by="idx asc",
+		pluck="bom",
+		limit=0,
+	)
+
+
+def _production_bom_rows(names):
+	if not names:
+		return []
+	rows = frappe.get_all(
+		"BOM",
+		filters={"name": ["in", names]},
+		fields=["name", "item", "quantity", "uom"],
+		limit=0,
+	)
+	by_name = {row.name: row for row in rows}
+	item_names = {
+		row.name: row.item_name
+		for row in frappe.get_all(
+			"Item",
+			filters={"name": ["in", [row.item for row in rows] or [""]]},
+			fields=["name", "item_name"],
+			limit=0,
+		)
+	}
+	return [
+		{
+			"bom": by_name[name].name,
+			"item": by_name[name].item,
+			"item_name": item_names.get(by_name[name].item) or by_name[name].item,
+			"quantity": by_name[name].quantity,
+			"uom": by_name[name].uom,
+		}
+		for name in names
+		if name in by_name
+	]
+
+
+@frappe.whitelist()
+def get_production_boms():
+	"""BOMs selected for the warehouse Production page."""
+	_require_set_access()
+	return {"boms": _production_bom_rows(_configured_production_boms())}
+
+
+@frappe.whitelist()
+def search_production_boms(txt=None):
+	"""Search active BOMs by BOM name, item code, or item name."""
+	_require_set_access()
+	txt = str(txt or "").strip()
+	if not txt:
+		return []
+	like = f"%{txt}%"
+	rows = frappe.get_all(
+		"BOM",
+		filters={"docstatus": 1, "is_active": 1},
+		or_filters=[["name", "like", like], ["item", "like", like]],
+		fields=["name", "item"],
+		order_by="modified desc",
+		limit=20,
+	)
+	item_codes = frappe.get_all(
+		"Item",
+		filters={"item_name": ["like", like]},
+		pluck="name",
+		limit=20,
+	)
+	if item_codes:
+		rows += frappe.get_all(
+			"BOM",
+			filters={"docstatus": 1, "is_active": 1, "item": ["in", item_codes]},
+			fields=["name", "item"],
+			order_by="modified desc",
+			limit=20,
+		)
+	unique = {}
+	for row in rows:
+		unique.setdefault(row.name, row)
+	item_names = {
+		row.name: row.item_name
+		for row in frappe.get_all(
+			"Item",
+			filters={"name": ["in", [row.item for row in unique.values()] or [""]]},
+			fields=["name", "item_name"],
+			limit=0,
+		)
+	}
+	return [
+		{
+			"value": row.name,
+			"label": f"{item_names.get(row.item) or row.item} · {row.name}",
+			"item": row.item,
+			"item_name": item_names.get(row.item) or row.item,
+		}
+		for row in unique.values()
+	]
+
+
+@frappe.whitelist()
+def set_production_boms(boms=None):
+	"""Replace the warehouse Production recipe list wholesale."""
+	_require_set_access()
+	parsed = boms
+	if isinstance(parsed, str):
+		try:
+			parsed = json.loads(parsed)
+		except ValueError:
+			frappe.throw(frappe._("Format boms tidak valid"))
+	if parsed is None:
+		parsed = []
+	if not isinstance(parsed, list):
+		frappe.throw(frappe._("Format boms tidak valid"))
+	ordered = []
+	for raw in parsed:
+		name = str(raw or "").strip()
+		if name and name not in ordered:
+			ordered.append(name)
+	invalid = []
+	for name in ordered:
+		row = frappe.db.get_value("BOM", name, ["docstatus", "is_active"], as_dict=True)
+		if not row or row.docstatus != 1 or not row.is_active:
+			invalid.append(name)
+	if invalid:
+		frappe.throw(frappe._("BOM tidak aktif: {0}").format(", ".join(invalid)))
+	doc = frappe.get_doc(GROUP_SETTING)
+	doc.set("production_boms", [{"bom": name} for name in ordered])
+	doc.save()
+	frappe.db.commit()
+	return {"ok": True, "boms": _production_bom_rows(ordered)}
 
